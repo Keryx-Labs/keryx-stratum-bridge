@@ -204,3 +204,25 @@ func TestTemporaryMiningReadinessDoesNotRevokeAuthorization(t *testing.T) {
 		t.Fatal("missing temporary readiness response")
 	}
 }
+
+func TestWorkerSelectionDoesNotDeadlock(t *testing.T) {
+	ctx, conn := gostratum.NewMockContext(context.Background(), zap.NewNop(), MiningStateGenerator())
+	t.Cleanup(func() { conn.Close() })
+	ctx.WalletAddr = "keryxtest:q"
+	ctx.WorkerName = "test01"
+	ctx.MarkAuthorized()
+	state := GetMiningState(ctx)
+	state.capabilitiesReady = true
+	state.declaredModels = []string{"aa"}
+	relay := &serviceRelay{clients: &clientListener{clients: map[int32]*gostratum.StratumContext{1: ctx}}}
+	done := make(chan int, 1)
+	go func() { done <- len(relay.workersForLocked("aa")) }()
+	select {
+	case n := <-done:
+		if n != 1 {
+			t.Fatalf("selected %d workers, want 1", n)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker selection deadlocked")
+	}
+}
