@@ -19,7 +19,7 @@ import (
 	"go.uber.org/zap/zapcore"
 )
 
-const version = "v1.3.0-h18"
+const version = "v1.0.0"
 const minBlockWaitTime = 500 * time.Millisecond
 
 type BridgeConfig struct {
