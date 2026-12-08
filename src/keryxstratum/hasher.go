@@ -69,6 +69,16 @@ func DiffToHash(diff float64) float64 {
 	return h
 }
 
+// TargetToHash is the expected work, in the unit of DiffToHash, of a share meeting `target`.
+func TargetToHash(target *big.Int) float64 {
+	if target.Sign() <= 0 {
+		return 0
+	}
+	work := new(big.Float).Quo(new(big.Float).SetMantExp(big.NewFloat(1), 256), new(big.Float).SetInt(target))
+	h, _ := work.Quo(work, bigGig).Float64()
+	return h
+}
+
 func SerializeBlockHeader(template *appmessage.RPCBlock) ([]byte, error) {
 	hasher, err := blake2b.New(32, []byte("BlockHash"))
 	if err != nil {

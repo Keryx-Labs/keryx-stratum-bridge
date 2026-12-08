@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io/ioutil"
 	"log"
+	"math"
 	"math/big"
 	"net"
 	"testing"
@@ -96,5 +97,14 @@ func TestBridge(t *testing.T) {
 		bytesRead, _ = serverConn.Read(buff)
 		log.Printf("server -> client: %d, '%s'", bytesRead, string(buff))
 		c.Write(buff)
+	}
+}
+
+func TestTargetToHashMatchesDiffToHash(t *testing.T) {
+	for _, d := range []float64{0.5, 4, 1024} {
+		got, want := TargetToHash(DiffToTarget(d)), DiffToHash(d)
+		if math.Abs(got-want)/want > 1e-3 {
+			t.Errorf("diff %v: TargetToHash %v, DiffToHash %v", d, got, want)
+		}
 	}
 }
