@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"go.uber.org/zap"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -28,6 +29,15 @@ const maxServiceTasks = 1024
 
 // Request horizon + audit span + maximum H16 opening backlog, from the pinned node.
 const serviceRetentionDAA = 72_000 + 270_000 + 36_000
+
+type drawSighting struct {
+	key   string
+	polls int
+}
+
+// stableDrawPolls is how many consecutive polls must list a draw before its opening is asked:
+// a fresh seed block can still be reorged out.
+const stableDrawPolls = 2
 
 // openingRetry is how long a worker gets to return an audit opening before it is asked again.
 const openingRetry = 3 * time.Minute
@@ -97,6 +107,8 @@ type serviceRelay struct {
 	seenAt     map[string]time.Time
 	sentAt     map[string]time.Time
 	answeredAt map[string]time.Time
+	// drawSeen counts the consecutive polls that listed the same draw of a response.
+	drawSeen map[string]drawSighting
 	// lastRequest is the most recently observed request, shown by the dashboard.
 	lastRequest string
 	lastGood    time.Time
@@ -428,12 +440,24 @@ func (s *serviceRelay) poll() error {
 			}
 		}
 		if task == nil {
-			return fmt.Errorf("node awaits an opening with no retained worker/trace receipt")
+			s.warnOnce("unknown-opening:"+o.ResponseTxid, "node awaits an opening with no retained worker/trace receipt", "response", o.ResponseTxid)
+			continue
 		}
 		if o.DeadlineDaa <= s.daa {
-			return fmt.Errorf("an inference audit deadline has expired")
+			s.warnOnce("expired:"+o.ResponseTxid, "inference audit deadline expired", "request", task.ID, "response", task.ResponseID, "deadline_daa", o.DeadlineDaa)
+			continue
 		}
 		task.Draw = o
+		if s.drawSeen == nil {
+			s.drawSeen = make(map[string]drawSighting)
+		}
+		seen := s.drawSeen[task.ResponseID]
+		if seen.key == openingKey(o) {
+			seen.polls++
+		} else {
+			seen = drawSighting{key: openingKey(o), polls: 1}
+		}
+		s.drawSeen[task.ResponseID] = seen
 		if task.DrawBlock == "" || drawSeed(task.DrawBlock, task.ResponseID) != o.Seed {
 			task.DrawBlock = ""
 			for _, p := range s.state.Chain {
@@ -444,7 +468,9 @@ func (s *serviceRelay) poll() error {
 			}
 		}
 		if task.DrawBlock == "" {
-			return fmt.Errorf("node draw has no retained canonical seed block")
+			// The seed block may still be reorged out: wait for a later poll.
+			task.Draw = nil
+			continue
 		}
 	}
 	if err = s.saveLocked(); err != nil {
@@ -503,14 +529,37 @@ func (s *serviceRelay) workersForLocked(model string) []*gostratum.StratumContex
 		}
 		st := GetMiningState(cl)
 		st.challengeLock.Lock()
-		ok := st.capabilitiesReady && st.HasDeclaredModel(model)
+		ready := st.capabilitiesReady
 		st.challengeLock.Unlock()
-		if ok {
+		if ready && st.HasDeclaredModel(model) {
 			out = append(out, cl)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Id < out[j].Id })
 	return out
+}
+
+// servingLocked reports whether `worker` holds a request it has not answered yet.
+func (s *serviceRelay) servingLocked(worker string) bool {
+	for h, t := range s.state.Tasks {
+		if t.Owner != worker || t.ResponseID != "" {
+			continue
+		}
+		if w, ok := s.active[h]; requestServable(w, ok, s.closed[h], s.daa) && !s.lastSent[h].IsZero() {
+			return true
+		}
+	}
+	return false
+}
+
+// openingsBuiltLocked reports whether verified openings for draw `key` already await publication.
+func (s *serviceRelay) openingsBuiltLocked(key string) bool {
+	for _, p := range s.state.Pending {
+		if p.Kind == "opening" && p.Digest == key {
+			return true
+		}
+	}
+	return false
 }
 
 // leastLoadedLocked picks the worker with the fewest unanswered requests and open audits.
@@ -537,36 +586,6 @@ func (s *serviceRelay) dispatchLocked() error {
 		keys = append(keys, h)
 	}
 	sort.Strings(keys)
-	// Audits are sent first; the worker queues new requests behind them.
-	for _, h := range keys {
-		t := s.state.Tasks[h]
-		if t.Draw == nil {
-			continue
-		}
-		cl := s.workerLocked(t.Owner, t.Model, nil)
-		if cl == nil {
-			if last, ok := s.lastSent[t.ID+"#owner-missing"]; !ok || time.Since(last) > openingRetry {
-				s.lastSent[t.ID+"#owner-missing"] = time.Now()
-				s.api.logger.Warnw("audit waits for its worker to reconnect", "request", t.ID, "response", t.ResponseID, "worker", t.Owner, "deadline_daa", t.Draw.DeadlineDaa)
-			}
-			continue
-		}
-		key := openingKey(t.Draw)
-		last, asked := s.lastSent[key]
-		if asked && time.Since(last) < openingRetry {
-			continue
-		}
-		if err := cl.Send(gostratum.NewEvent("", "mining.ai_opening", []any{t.ID, t.ResponseID, t.Draw.Seed, t.Draw.AttentionPath, "", ""})); err != nil {
-			return err
-		}
-		if s.sentAt != nil {
-			if _, ok := s.sentAt[key]; !ok {
-				s.sentAt[key] = time.Now()
-			}
-		}
-		s.info("audit opening requested", "request", t.ID, "response", t.ResponseID, "worker", cl.WorkerName, "pieces", t.Draw.Pieces, "path", t.Draw.AttentionPath, "deadline_daa", t.Draw.DeadlineDaa, "retry", asked)
-		s.lastSent[key] = time.Now()
-	}
 	for _, h := range keys {
 		t := s.state.Tasks[h]
 		if w, ok := s.active[h]; !requestServable(w, ok, s.closed[h], s.daa) || t.ResponseID != "" {
@@ -617,6 +636,42 @@ func (s *serviceRelay) dispatchLocked() error {
 		}
 		s.info("inference request sent", "request", h, "worker", cl.WorkerName, "tier", v.Tier, "since_observed", since(s.seenAt, h))
 	}
+	// Inference first: a worker with an unanswered request gets no audit work.
+	for _, h := range keys {
+		t := s.state.Tasks[h]
+		if t.Draw == nil {
+			continue
+		}
+		cl := s.workerLocked(t.Owner, t.Model, nil)
+		if cl != nil && s.servingLocked(cl.WorkerName) {
+			continue
+		}
+		if cl == nil {
+			if last, ok := s.lastSent[t.ID+"#owner-missing"]; !ok || time.Since(last) > openingRetry {
+				s.lastSent[t.ID+"#owner-missing"] = time.Now()
+				s.api.logger.Warnw("audit waits for its worker to reconnect", "request", t.ID, "response", t.ResponseID, "worker", t.Owner, "deadline_daa", t.Draw.DeadlineDaa)
+			}
+			continue
+		}
+		key := openingKey(t.Draw)
+		if s.drawSeen[t.ResponseID].key != key || s.drawSeen[t.ResponseID].polls < stableDrawPolls || s.openingsBuiltLocked(key) {
+			continue
+		}
+		last, asked := s.lastSent[key]
+		if asked && time.Since(last) < openingRetry {
+			continue
+		}
+		if err := cl.Send(gostratum.NewEvent("", "mining.ai_opening", []any{t.ID, t.ResponseID, t.Draw.Seed, t.Draw.AttentionPath, "", ""})); err != nil {
+			return err
+		}
+		if s.sentAt != nil {
+			if _, ok := s.sentAt[key]; !ok {
+				s.sentAt[key] = time.Now()
+			}
+		}
+		s.info("audit opening requested", "request", t.ID, "response", t.ResponseID, "worker", cl.WorkerName, "pieces", t.Draw.Pieces, "path", t.Draw.AttentionPath, "deadline_daa", t.Draw.DeadlineDaa, "retry", asked)
+		s.lastSent[key] = time.Now()
+	}
 	return nil
 }
 
@@ -658,6 +713,11 @@ func (s *serviceRelay) submitLocked() error {
 			delete(s.lastSubmit, id)
 			continue
 		}
+		if p.Kind == "response" && s.closed[p.Task] {
+			delete(s.state.Pending, id)
+			delete(s.lastSubmit, id)
+			continue
+		}
 		if w, ok := s.active[p.Task]; p.Kind == "response" && !requestOpen(w, ok, s.daa) {
 			continue
 		}
@@ -674,7 +734,8 @@ func (s *serviceRelay) submitLocked() error {
 		sent++
 		s.lastSubmit[id] = time.Now()
 		returnedID, err := s.rpc.SubmitServiceTransaction(p.TX.SubnetworkID, p.TX.Payload)
-		if err != nil && strings.Contains(err.Error(), "already accepted by the consensus") {
+		if err != nil && (strings.Contains(err.Error(), "already accepted by the consensus") ||
+			(p.Kind == "opening" && strings.Contains(err.Error(), "is not awaited"))) {
 			delete(s.state.Pending, id)
 			delete(s.lastSubmit, id)
 			continue
@@ -694,6 +755,35 @@ func (s *serviceRelay) submitLocked() error {
 	return s.saveLocked()
 }
 
+// warnOnce logs a warning at most once per key and openingRetry.
+func (s *serviceRelay) warnOnce(key, msg string, kv ...any) {
+	if s.lastSent == nil {
+		return
+	}
+	if last, ok := s.lastSent["warn:"+key]; ok && time.Since(last) < openingRetry {
+		return
+	}
+	s.lastSent["warn:"+key] = time.Now()
+	if s.api != nil && s.api.logger != nil {
+		s.api.logger.Warnw(msg, kv...)
+	}
+}
+
+// submitNowLocked publishes a prepared envelope at once; failures are retried by the poll loop.
+func (s *serviceRelay) submitNowLocked(id string) {
+	p := s.state.Pending[id]
+	if p == nil || s.rpc == nil {
+		return
+	}
+	if s.lastSubmit != nil {
+		s.lastSubmit[id] = time.Now()
+	}
+	returned, err := s.rpc.SubmitServiceTransaction(p.TX.SubnetworkID, p.TX.Payload)
+	if err == nil && returned == id {
+		s.info("service transaction submitted", "kind", p.Kind, "txid", id, "request", p.Task)
+	}
+}
+
 func (s *serviceRelay) info(msg string, kv ...any) {
 	if s.api != nil && s.api.logger != nil {
 		s.api.logger.Infow(msg, kv...)
@@ -709,6 +799,9 @@ func since(m map[string]time.Time, key string) time.Duration {
 }
 
 func relayError(ctx *gostratum.StratumContext, event gostratum.JsonRpcEvent, code int, message string) error {
+	if ctx.Logger != nil {
+		ctx.Logger.Warn("worker message refused", zap.String("method", string(event.Method)), zap.Int("code", code), zap.String("reason", message))
+	}
 	return ctx.Reply(gostratum.JsonRpcResponse{Id: event.Id, Result: nil, Error: []any{code, message, nil}})
 }
 
@@ -724,8 +817,10 @@ func (s *serviceRelay) HandleAnswer(ctx *gostratum.StratumContext, event gostrat
 			return relayError(ctx, event, 20, "invalid response fields")
 		}
 	}
+	arrived := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.info("inference answer arrived", "request", p[1], "worker", ctx.WorkerName, "since_sent", since(s.sentAt, p[1]), "lock_wait", time.Since(arrived).Round(time.Millisecond))
 	t := s.state.Tasks[p[1]]
 	if t == nil || (t.Owner != ctx.WorkerName && !slices.Contains(t.Sent, ctx.WorkerName)) || p[0] != workerLogin(ctx) || p[2] != t.ID || p[3] != t.Model {
 		return relayError(ctx, event, 24, "response does not belong to this worker/request/model")
@@ -794,6 +889,9 @@ func (s *serviceRelay) HandleAnswer(ctx *gostratum.StratumContext, event gostrat
 		s.err = "cannot persist prepared response"
 		return relayError(ctx, event, 46, "response persistence failed")
 	}
+	if awaited {
+		s.submitNowLocked(id)
+	}
 	return ctx.Reply(gostratum.NewResponse(event, true, nil))
 }
 
@@ -836,6 +934,7 @@ func (s *serviceRelay) HandleOpening(ctx *gostratum.StratumContext, event gostra
 	}
 	v, err := s.verifier.call(map[string]any{"op": "opening", "body": get(4), "response": t.ResponseID, "seed_block": t.DrawBlock, "draw_seed": draw.Seed, "path": path, "pieces": draw.Pieces, "payload": t.Payload, "request": t.ID, "signed_response": t.ResponsePayload, "previous_root": previous, "accepted_daa": draw.AcceptedDaa})
 	if err != nil {
+		s.api.logger.Warnw("audit opening rejected by the verifier", "request", t.ID, "response", t.ResponseID, "pieces", draw.Pieces, "path", path, "accepted_daa", draw.AcceptedDaa, "error", err)
 		return relayError(ctx, event, 20, "invalid audit opening or seed binding")
 	}
 	for _, payload := range v.Payloads {
@@ -855,6 +954,11 @@ func (s *serviceRelay) HandleOpening(ctx *gostratum.StratumContext, event gostra
 	if err = s.saveLocked(); err != nil {
 		s.err = "cannot persist prepared opening"
 		return relayError(ctx, event, 46, "opening persistence failed")
+	}
+	for _, payload := range v.Payloads {
+		if _, id, err := serviceTransaction("0600000000000000000000000000000000000000", payload); err == nil {
+			s.submitNowLocked(id)
+		}
 	}
 	return ctx.Reply(gostratum.NewResponse(event, true, nil))
 }

@@ -112,6 +112,7 @@ func (sh *shareHandler) getCreateStats(ctx *gostratum.StratumContext) *WorkStats
 type submitInfo struct {
 	provenFinal uint64
 	provenTier  uint32
+	verifyTime  time.Duration
 	jobID       int
 	block       *appmessage.RPCBlock
 	wireBlock   *keryxwire.RpcBlock
@@ -257,6 +258,7 @@ func (sh *shareHandler) HandleSubmit(ctx *gostratum.StratumContext, event gostra
 	for i := 0; i < 16; i++ {
 		targetBytes[i], targetBytes[31-i] = targetBytes[31-i], targetBytes[i]
 	}
+	verifyStart := time.Now()
 	proven, err := sh.verifier.call(map[string]any{"op": "proof", "pph": hex.EncodeToString(prePow), "timestamp": uint64(si.wireBlock.Header.Timestamp), "nonce": si.nonceVal, "daa": si.wireBlock.Header.DaaScore, "target_le": hex.EncodeToString(targetBytes), "proof": hex.EncodeToString(si.pomProof)})
 	if err != nil || !state.HasDeclaredModel(proven.Model) {
 		RecordInvalidShare(ctx)
@@ -280,6 +282,7 @@ func (sh *shareHandler) HandleSubmit(ctx *gostratum.StratumContext, event gostra
 	}
 	si.provenFinal = proven.FinalState
 	si.provenTier = proven.Tier
+	si.verifyTime = time.Since(verifyStart)
 	if pow.Cmp(&blockTarget) <= 0 {
 		accepted, err := sh.submitWithProof(ctx, si, event.Id)
 		if err != nil {
@@ -289,14 +292,18 @@ func (sh *shareHandler) HandleSubmit(ctx *gostratum.StratumContext, event gostra
 			return nil
 		}
 	}
+	credited := diff.hashValue
+	if verificationTarget.Cmp(shareTarget) > 0 {
+		credited = TargetToHash(verificationTarget)
+	}
 	stats := sh.getCreateStats(ctx)
 	stats.SharesFound.Add(1)
-	stats.SharesDiff.Add(diff.hashValue)
+	stats.SharesDiff.Add(credited)
 	sh.statsLock.Lock()
 	stats.LastShare = time.Now()
 	sh.statsLock.Unlock()
 	sh.overall.SharesFound.Add(1)
-	RecordShareFound(ctx, diff.hashValue)
+	RecordShareFound(ctx, credited)
 	return ctx.Reply(gostratum.JsonRpcResponse{Id: event.Id, Result: true})
 }
 
@@ -371,8 +378,9 @@ func (sh *shareHandler) submitWithProof(ctx *gostratum.StratumContext, si *submi
 		blockhash = hex.EncodeToString(hashBytes)
 	}
 
+	submitStart := time.Now()
 	response, err := sh.wire.SubmitBlock(block)
-	ctx.Logger.Info(fmt.Sprintf("Submitted block %s", blockhash))
+	ctx.Logger.Info(fmt.Sprintf("Submitted block %s", blockhash), zap.Duration("verify", si.verifyTime), zap.Duration("submit", time.Since(submitStart)))
 	rejection := ""
 	if err != nil {
 		rejection = err.Error()

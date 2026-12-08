@@ -163,6 +163,9 @@ func shortValue(v any) string {
 		return s[:8] + "…"
 	}
 	if d, ok := v.(time.Duration); ok {
+		if d < time.Second {
+			return d.Round(time.Millisecond).String()
+		}
 		return d.Round(100 * time.Millisecond).String()
 	}
 	return s
