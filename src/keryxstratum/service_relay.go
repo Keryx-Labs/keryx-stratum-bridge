@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -28,8 +29,17 @@ const maxServiceTasks = 1024
 // Request horizon + audit span + maximum H16 opening backlog, from the pinned node.
 const serviceRetentionDAA = 72_000 + 270_000 + 36_000
 
+// openingRetry is how long a worker gets to return an audit opening before it is asked again.
+const openingRetry = 3 * time.Minute
+
 // pendingRequestHorizonDAA mirrors the node's SERVICE_LEDGER_HORIZON_DAA.
 const pendingRequestHorizonDAA = 72_000
+
+// requestServable reports whether a worker may answer a request: awaited by the node, or not
+// yet accepted on chain and not closed for this identity.
+func requestServable(window uint64, present, closed bool, daa uint64) bool {
+	return requestOpen(window, present, daa) || (!present && !closed)
+}
 
 // requestOpen reports whether a node await status admits an answer; a zero window end means
 // the request is pending and its audit is not armed yet.
@@ -42,6 +52,7 @@ type relayTask struct {
 	Payload         string                   `json:"payload"` // encrypted on-chain request, never the plaintext prompt
 	DAA             uint64                   `json:"daa"`
 	Owner           string                   `json:"owner,omitempty"` // authenticated worker identity, stable across reconnects
+	Sent            []string                 `json:"sent,omitempty"`  // workers the request was sent to
 	ResponseID      string                   `json:"response_id,omitempty"`
 	AnswerDigest    string                   `json:"answer_digest,omitempty"`
 	Model           string                   `json:"model,omitempty"`
@@ -80,11 +91,17 @@ type serviceRelay struct {
 	path       string
 	state      relayState
 	active     map[string]uint64
+	closed     map[string]bool
 	lastSent   map[string]time.Time
 	lastSubmit map[string]time.Time
-	lastGood   time.Time
-	daa        uint64
-	err        string
+	seenAt     map[string]time.Time
+	sentAt     map[string]time.Time
+	answeredAt map[string]time.Time
+	// lastRequest is the most recently observed request, shown by the dashboard.
+	lastRequest string
+	lastGood    time.Time
+	daa         uint64
+	err         string
 }
 
 func newServiceRelay(api *KeryxApi, verifier *protocolVerifier, path string) (*serviceRelay, error) {
@@ -92,7 +109,8 @@ func newServiceRelay(api *KeryxApi, verifier *protocolVerifier, path string) (*s
 		return nil, fmt.Errorf("service_state_file is required")
 	}
 	s := &serviceRelay{api: api, rpc: keryxrpc.NewClient(api.address), verifier: verifier, path: path,
-		active: make(map[string]uint64), lastSent: make(map[string]time.Time), lastSubmit: make(map[string]time.Time)}
+		active: make(map[string]uint64), lastSent: make(map[string]time.Time), lastSubmit: make(map[string]time.Time),
+		seenAt: make(map[string]time.Time), sentAt: make(map[string]time.Time), answeredAt: make(map[string]time.Time)}
 	s.state = relayState{Version: 1, Escrow: verifier.identity.Pubkey, Identity: verifier.identity.Identity,
 		Tasks: make(map[string]*relayTask), Pending: make(map[string]*relayTX)}
 	info, statErr := os.Stat(path)
@@ -225,6 +243,11 @@ func (s *serviceRelay) observeLocked(block *w.RpcBlock) error {
 			return fmt.Errorf("service task capacity reached; retain state and stop accepting new work")
 		}
 		s.state.Tasks[id] = &relayTask{ID: id, Payload: tx.Payload, DAA: block.Header.DaaScore}
+		if s.seenAt != nil {
+			s.seenAt[id] = time.Now()
+		}
+		s.lastRequest = id
+		s.info("inference request observed", "request", id, "daa", block.Header.DaaScore)
 	}
 	return nil
 }
@@ -356,7 +379,11 @@ func (s *serviceRelay) poll() error {
 	for id, t := range s.state.Tasks {
 		if s.daa > t.DAA && s.daa-t.DAA > serviceRetentionDAA && t.Draw == nil {
 			delete(s.state.Tasks, id)
-			delete(s.lastSent, id)
+			for k := range s.lastSent {
+				if strings.HasPrefix(k, id) {
+					delete(s.lastSent, k)
+				}
+			}
 		}
 	}
 	if err = s.observeLocked(template.Block); err != nil {
@@ -381,6 +408,10 @@ func (s *serviceRelay) poll() error {
 	s.active = make(map[string]uint64)
 	for _, r := range ledger.AwaitedRequests {
 		s.active[r.RequestHash] = r.WindowEndDaa
+	}
+	s.closed = make(map[string]bool)
+	for _, h := range ledger.ClosedRequests {
+		s.closed[h] = true
 	}
 	for _, t := range s.state.Tasks {
 		t.Draw = nil
@@ -461,14 +492,52 @@ func (s *serviceRelay) workerLocked(owner, model string, busy map[string]bool) *
 	return selected
 }
 
+// workersForLocked returns the connected authorized workers that declared `model`.
+func (s *serviceRelay) workersForLocked(model string) []*gostratum.StratumContext {
+	s.clients.clientLock.RLock()
+	defer s.clients.clientLock.RUnlock()
+	var out []*gostratum.StratumContext
+	for _, cl := range s.clients.clients {
+		if !cl.Connected() || !cl.IsAuthorized() {
+			continue
+		}
+		st := GetMiningState(cl)
+		st.challengeLock.Lock()
+		ok := st.capabilitiesReady && st.HasDeclaredModel(model)
+		st.challengeLock.Unlock()
+		if ok {
+			out = append(out, cl)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Id < out[j].Id })
+	return out
+}
+
+// leastLoadedLocked picks the worker with the fewest unanswered requests and open audits.
+func (s *serviceRelay) leastLoadedLocked(workers []*gostratum.StratumContext) *gostratum.StratumContext {
+	var best *gostratum.StratumContext
+	bestLoad := 0
+	for _, c := range workers {
+		load := 0
+		for _, t := range s.state.Tasks {
+			if t.Owner == c.WorkerName && (t.ResponseID == "" || t.Draw != nil) {
+				load++
+			}
+		}
+		if best == nil || load < bestLoad {
+			best, bestLoad = c, load
+		}
+	}
+	return best
+}
+
 func (s *serviceRelay) dispatchLocked() error {
-	busy := make(map[string]bool)
 	keys := make([]string, 0, len(s.state.Tasks))
 	for h := range s.state.Tasks {
 		keys = append(keys, h)
 	}
 	sort.Strings(keys)
-	// Audits take priority over new requests.
+	// Audits are sent first; the worker queues new requests behind them.
 	for _, h := range keys {
 		t := s.state.Tasks[h]
 		if t.Draw == nil {
@@ -476,49 +545,77 @@ func (s *serviceRelay) dispatchLocked() error {
 		}
 		cl := s.workerLocked(t.Owner, t.Model, nil)
 		if cl == nil {
-			return fmt.Errorf("an owning audit worker is unavailable")
+			if last, ok := s.lastSent[t.ID+"#owner-missing"]; !ok || time.Since(last) > openingRetry {
+				s.lastSent[t.ID+"#owner-missing"] = time.Now()
+				s.api.logger.Warnw("audit waits for its worker to reconnect", "request", t.ID, "response", t.ResponseID, "worker", t.Owner, "deadline_daa", t.Draw.DeadlineDaa)
+			}
+			continue
 		}
-		busy[cl.WorkerName] = true
 		key := openingKey(t.Draw)
-		if time.Since(s.lastSent[key]) < 10*time.Second {
+		last, asked := s.lastSent[key]
+		if asked && time.Since(last) < openingRetry {
 			continue
 		}
 		if err := cl.Send(gostratum.NewEvent("", "mining.ai_opening", []any{t.ID, t.ResponseID, t.Draw.Seed, t.Draw.AttentionPath, "", ""})); err != nil {
 			return err
 		}
+		if s.sentAt != nil {
+			if _, ok := s.sentAt[key]; !ok {
+				s.sentAt[key] = time.Now()
+			}
+		}
+		s.info("audit opening requested", "request", t.ID, "response", t.ResponseID, "worker", cl.WorkerName, "pieces", t.Draw.Pieces, "path", t.Draw.AttentionPath, "deadline_daa", t.Draw.DeadlineDaa, "retry", asked)
 		s.lastSent[key] = time.Now()
 	}
 	for _, h := range keys {
 		t := s.state.Tasks[h]
-		if w, ok := s.active[h]; !requestOpen(w, ok, s.daa) || t.ResponseID != "" {
+		if w, ok := s.active[h]; !requestServable(w, ok, s.closed[h], s.daa) || t.ResponseID != "" {
 			continue
 		}
 		v, err := s.verifier.call(map[string]any{"op": "request", "payload": t.Payload, "request_daa": t.DAA})
 		if err != nil {
 			return err
 		}
-		cl := s.workerLocked(t.Owner, v.Model, busy)
-		if cl == nil && t.Owner != "" && time.Since(s.lastSent[h]) > 30*time.Second {
-			t.Owner = ""
-			cl = s.workerLocked("", v.Model, busy)
-		}
-		if cl == nil || busy[cl.WorkerName] {
-			continue
-		}
-		busy[cl.WorkerName] = true
-		if time.Since(s.lastSent[h]) < 30*time.Second {
-			continue
-		}
-		t.Owner = cl.WorkerName
 		t.Model = v.Model
-		if err = s.saveLocked(); err != nil {
-			return err
+		var cl *gostratum.StratumContext
+		workers := s.workersForLocked(v.Model)
+		for _, c := range workers {
+			if c.WorkerName == t.Owner {
+				cl = c
+			}
+		}
+		if cl == nil {
+			cl = s.leastLoadedLocked(workers)
+			if cl != nil && t.Owner != "" {
+				s.info("inference request reassigned", "request", h, "from", t.Owner, "to", cl.WorkerName)
+			}
+		}
+		if cl == nil {
+			continue
+		}
+		conn := fmt.Sprintf("%s#%d", h, cl.Id)
+		if _, done := s.lastSent[conn]; done {
+			continue
+		}
+		if t.Owner != cl.WorkerName {
+			t.Owner = cl.WorkerName
+			t.Sent = append(t.Sent, cl.WorkerName)
+			if err = s.saveLocked(); err != nil {
+				return err
+			}
 		}
 		ext := map[string]any{"trace": map[string]any{"tier": v.Tier, "chain": true, "attention": true, "prompt_len": v.PromptLen}}
 		if err = cl.Send(gostratum.NewEvent("", "mining.ai_request", []any{t.ID, t.ID, t.ID, v.Model, v.Prompt, v.MaxTokens, v.Reward, ext})); err != nil {
-			return err
+			continue
 		}
+		s.lastSent[conn] = time.Now()
 		s.lastSent[h] = time.Now()
+		if s.sentAt != nil {
+			if _, ok := s.sentAt[h]; !ok {
+				s.sentAt[h] = time.Now()
+			}
+		}
+		s.info("inference request sent", "request", h, "worker", cl.WorkerName, "tier", v.Tier, "since_observed", since(s.seenAt, h))
 	}
 	return nil
 }
@@ -577,16 +674,38 @@ func (s *serviceRelay) submitLocked() error {
 		sent++
 		s.lastSubmit[id] = time.Now()
 		returnedID, err := s.rpc.SubmitServiceTransaction(p.TX.SubnetworkID, p.TX.Payload)
+		if err != nil && strings.Contains(err.Error(), "already accepted by the consensus") {
+			delete(s.state.Pending, id)
+			delete(s.lastSubmit, id)
+			continue
+		}
 		if err != nil {
-			s.api.logger.Warnw("prepared service transaction remains pending", "kind", p.Kind, "txid", id)
+			if !strings.Contains(err.Error(), "already") {
+				s.api.logger.Warnw("prepared service transaction remains pending", "kind", p.Kind, "txid", id, "error", err)
+			}
 			continue
 		}
 		if returnedID != id {
 			return fmt.Errorf("node service transaction ID mismatch")
 		}
+		s.info("service transaction submitted", "kind", p.Kind, "txid", id, "request", p.Task)
 		// Mempool admission is not chain acceptance. Keep the envelope for reconciliation.
 	}
 	return s.saveLocked()
+}
+
+func (s *serviceRelay) info(msg string, kv ...any) {
+	if s.api != nil && s.api.logger != nil {
+		s.api.logger.Infow(msg, kv...)
+	}
+}
+
+// since returns the time elapsed since m[key], or zero when unknown.
+func since(m map[string]time.Time, key string) time.Duration {
+	if at, ok := m[key]; ok {
+		return time.Since(at).Round(time.Millisecond)
+	}
+	return 0
 }
 
 func relayError(ctx *gostratum.StratumContext, event gostratum.JsonRpcEvent, code int, message string) error {
@@ -608,7 +727,7 @@ func (s *serviceRelay) HandleAnswer(ctx *gostratum.StratumContext, event gostrat
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t := s.state.Tasks[p[1]]
-	if t == nil || t.Owner != ctx.WorkerName || p[0] != workerLogin(ctx) || p[2] != t.ID || p[3] != t.Model {
+	if t == nil || (t.Owner != ctx.WorkerName && !slices.Contains(t.Sent, ctx.WorkerName)) || p[0] != workerLogin(ctx) || p[2] != t.ID || p[3] != t.Model {
 		return relayError(ctx, event, 24, "response does not belong to this worker/request/model")
 	}
 	raw, err := json.Marshal(event.Params)
@@ -618,7 +737,7 @@ func (s *serviceRelay) HandleAnswer(ctx *gostratum.StratumContext, event gostrat
 	digest := fmt.Sprintf("%x", sha256.Sum256(raw))
 	if t.ResponseID != "" {
 		if t.AnswerDigest != digest {
-			return relayError(ctx, event, 22, "request already has another prepared response")
+			return relayError(ctx, event, 22, "already answered by another worker")
 		}
 		if err := s.saveLocked(); err != nil {
 			s.err = "cannot persist prepared response"
@@ -631,13 +750,16 @@ func (s *serviceRelay) HandleAnswer(ctx *gostratum.StratumContext, event gostrat
 		return relayError(ctx, event, 46, "node obligation check unavailable")
 	}
 	var deadline uint64
-	awaited := false
+	awaited, closed := false, false
 	for _, r := range ledger.AwaitedRequests {
 		if r.RequestHash == t.ID {
 			deadline, awaited = r.WindowEndDaa, true
 		}
 	}
-	if !requestOpen(deadline, awaited, ledger.VirtualDaaScore) {
+	for _, h := range ledger.ClosedRequests {
+		closed = closed || h == t.ID
+	}
+	if !requestServable(deadline, awaited, closed, ledger.VirtualDaaScore) {
 		return relayError(ctx, event, 21, "request is not currently awaited")
 	}
 	if deadline == 0 {
@@ -660,8 +782,13 @@ func (s *serviceRelay) HandleAnswer(ctx *gostratum.StratumContext, event gostrat
 		return relayError(ctx, event, 20, "invalid signed response")
 	}
 	t.ResponseID = id
+	t.Owner = ctx.WorkerName
 	t.AnswerDigest = digest
 	t.ResponsePayload = v.Payload
+	if s.answeredAt != nil {
+		s.answeredAt[t.ID] = time.Now()
+	}
+	s.info("inference answer received", "request", t.ID, "worker", ctx.WorkerName, "response", id, "since_sent", since(s.sentAt, t.ID), "since_observed", since(s.seenAt, t.ID))
 	s.state.Pending[id] = &relayTX{TX: tx, Task: t.ID, Deadline: deadline, Kind: "response", Digest: digest}
 	if err = s.saveLocked(); err != nil {
 		s.err = "cannot persist prepared response"
@@ -718,6 +845,7 @@ func (s *serviceRelay) HandleOpening(ctx *gostratum.StratumContext, event gostra
 		}
 		s.state.Pending[id] = &relayTX{TX: tx, Task: t.ID, Deadline: draw.DeadlineDaa, Kind: "opening", Digest: openingKey(draw)}
 	}
+	s.info("audit opening verified", "request", t.ID, "response", t.ResponseID, "worker", ctx.WorkerName, "transactions", len(v.Payloads), "pieces", draw.Pieces, "path", path, "since_requested", since(s.sentAt, openingKey(draw)))
 	if v.AttentionRoot != "" {
 		if t.PhaseRoots == nil {
 			t.PhaseRoots = make(map[string]string)

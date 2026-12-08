@@ -147,3 +147,15 @@ func TestUnarmedPendingRequestIsOpen(t *testing.T) {
 		}
 	}
 }
+
+func TestRequestNotYetOnChainIsServable(t *testing.T) {
+	if !requestServable(0, false, false, 100) {
+		t.Error("a request the node does not know yet must be servable")
+	}
+	if requestServable(0, false, true, 100) {
+		t.Error("a closed request must not be served")
+	}
+	if requestServable(90, true, false, 100) {
+		t.Error("an expired window must not be served")
+	}
+}

@@ -17,7 +17,7 @@ func (c *Client) SubmitServiceTransaction(subnetwork, payload string) (string, e
 		return "", fmt.Errorf("unexpected submit-transaction response")
 	}
 	if r.Error != nil {
-		return "", fmt.Errorf("node service transaction rejected")
+		return "", fmt.Errorf("node service transaction rejected: %s", r.Error.Message)
 	}
 	return r.TransactionId, nil
 }
