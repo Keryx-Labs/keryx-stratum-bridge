@@ -12,9 +12,9 @@ import (
 	"go.uber.org/zap"
 )
 
-// maxLineSize caps a single stratum line. A v3 submit carries a hex-encoded PoM
-// proof, so lines can be large; mirrors the miner's 2MB codec limit.
-const maxLineSize = 2 * 1024 * 1024
+// maxLineSize caps a single stratum line. A v3 submit or an audit opening carries
+// hex-encoded proofs, so lines can be large.
+const maxLineSize = 8 * 1024 * 1024
 
 func spawnClientListener(ctx *StratumContext, connection net.Conn, s *StratumListener) error {
 	defer ctx.Disconnect()

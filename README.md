@@ -1,8 +1,10 @@
-# Keryx Stratum bridge — H15/H16 update
+# Keryx Stratum bridge — H18 update
 
 Bridge for the official Keryx miner's Stratum v3 mining and private inference protocol, updated for H15/H16 with strikes displayed by delegated escrow key. Bounded Windows/RTX 5080 runs passed mining, a private request/response and the audits actually drawn under both H15 (isolated testnet chain) and H16 (public testnet). See the [inference validation record](docs/validation/h15-h16-inference-20261111.md) for exact versions, evidence and limits.
 
-Consensus source: [keryx-node a69a1a08](https://github.com/Keryx-Labs/keryx-node/tree/a69a1a08c0e49181eecafd6128695dd0d7c667e3). Wire reference: [keryx-miner v0.6.1 / 4167e409](https://github.com/Keryx-Labs/keryx-miner/tree/4167e409e3217580ca257ca3eb35792260b7e40f). Bridge base: `d9fe31ff91337922c4c593d3717f01f002518a23`.
+Consensus source: [keryx-node v1.6.9 / feeeaad8](https://github.com/Keryx-Labs/keryx-node/tree/feeeaad8313c4947d9e8b72f1b1dd3414532af57). Wire reference: [keryx-miner v0.6.4 / d1cf8b5d](https://github.com/Keryx-Labs/keryx-miner/tree/d1cf8b5d463a033d447b6ea3c458392801e80067).
+
+H18 update: PoM proofs, requests and audits follow the lineup of their DAA (H18: eight tiers). Decision requests (tiers 0 and 1) are relayed with no generation budget and their answers checked against the committed decision. Audit openings cover the H18 pieces (decision, selection, compressed attention, n-gram lookup) and stage-2 trace and selection pieces sent in parts. Bridge base: `d9fe31ff91337922c4c593d3717f01f002518a23`.
 
 This bridge serves one explicitly configured payout address and its delegated escrow key. It is intended for an operator's authenticated workers. It does not implement a public pool's user accounts, share accounting, payouts or independent escrow keys per worker.
 
@@ -60,7 +62,7 @@ Prometheus exposes `ks_escrow_service_status{escrow_key,service_identity,field}`
 
 This branch intentionally fails closed with the old sample configuration. Keep the original node, miner and personal keys outside this checkout. Preserve the service state file and each owning miner's trace store across reconnects and upgrades.
 
-H15/H16 are not the block-task fork: `block_task_activation` is unscheduled on both pinned networks. The existing experimental v4 code is not enabled as a shortcut for H15.
+H15 to H18 are not the block-task fork: `block_task_activation` is unscheduled on both pinned networks. The existing experimental v4 code is not enabled as a shortcut for H15.
 
 The inherited legacy automatic claim loop is **not started**. Its 36,000-block assumptions and optimistic mempool accounting are unsuitable as a claim authority for the current 792,000-block service-bond escrow regime. This update signs only zero-input/zero-output service publications; recovering locked escrow requires a separately validated current claim tool and the correct dedicated key. No escrow or wallet funds were spent to validate this branch.
 

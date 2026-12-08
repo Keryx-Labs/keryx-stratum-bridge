@@ -209,7 +209,7 @@ func (s *serviceRelay) observeLocked(block *w.RpcBlock) error {
 			continue
 		}
 		// This is a local decryptability check, not an approval or a miner attestation.
-		if _, err = s.verifier.call(map[string]any{"op": "request", "payload": tx.Payload}); err != nil {
+		if _, err = s.verifier.call(map[string]any{"op": "request", "payload": tx.Payload, "request_daa": block.Header.DaaScore}); err != nil {
 			continue
 		}
 		if len(s.state.Tasks) >= maxServiceTasks {
@@ -484,7 +484,7 @@ func (s *serviceRelay) dispatchLocked() error {
 		if s.active[h] <= s.daa || t.ResponseID != "" {
 			continue
 		}
-		v, err := s.verifier.call(map[string]any{"op": "request", "payload": t.Payload})
+		v, err := s.verifier.call(map[string]any{"op": "request", "payload": t.Payload, "request_daa": t.DAA})
 		if err != nil {
 			return err
 		}
@@ -638,7 +638,7 @@ func (s *serviceRelay) HandleAnswer(ctx *gostratum.StratumContext, event gostrat
 	if json.Unmarshal(extBytes, &ext) != nil {
 		return relayError(ctx, event, 20, "invalid trace extension")
 	}
-	v, err := s.verifier.call(map[string]any{"op": "answer", "payload": t.Payload, "request": t.ID, "text": p[4], "trace": ext.Trace, "body": ext.Body, "daa": ledger.VirtualDaaScore})
+	v, err := s.verifier.call(map[string]any{"op": "answer", "payload": t.Payload, "request": t.ID, "text": p[4], "trace": ext.Trace, "body": ext.Body, "daa": ledger.VirtualDaaScore, "request_daa": t.DAA})
 	if err != nil {
 		return relayError(ctx, event, 20, "answer/trace verification failed")
 	}
@@ -694,7 +694,7 @@ func (s *serviceRelay) HandleOpening(ctx *gostratum.StratumContext, event gostra
 		parent.AttentionPath = path[:len(path)-1]
 		previous = t.PhaseRoots[openingKey(parent)]
 	}
-	v, err := s.verifier.call(map[string]any{"op": "opening", "body": get(4), "response": t.ResponseID, "seed_block": t.DrawBlock, "draw_seed": draw.Seed, "path": path, "pieces": draw.Pieces, "payload": t.Payload, "request": t.ID, "signed_response": t.ResponsePayload, "previous_root": previous})
+	v, err := s.verifier.call(map[string]any{"op": "opening", "body": get(4), "response": t.ResponseID, "seed_block": t.DrawBlock, "draw_seed": draw.Seed, "path": path, "pieces": draw.Pieces, "payload": t.Payload, "request": t.ID, "signed_response": t.ResponsePayload, "previous_root": previous, "accepted_daa": draw.AcceptedDaa})
 	if err != nil {
 		return relayError(ctx, event, 20, "invalid audit opening or seed binding")
 	}

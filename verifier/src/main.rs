@@ -8,22 +8,23 @@ use keryx_consensus_core::{
         miner_key, opening_signature_message, responder_signature_message, verify_escrow_delegation,
     },
     config::params::{
-        H15_ACTIVATION_DAA, H16_ACTIVATION_DAA, TESTNET_H15_ACTIVATION_DAA,
-        TESTNET_H16_ACTIVATION_DAA, pom_v5_pad_tiles, service_tiers,
+        H15_ACTIVATION_DAA, H16_ACTIVATION_DAA, H18_ACTIVATION_DAA, Lineup, TESTNET_H15_ACTIVATION_DAA,
+        TESTNET_H16_ACTIVATION_DAA, TESTNET_H18_ACTIVATION_DAA, TraceRules, pom_v5_pad_tiles,
+        trace_rules,
     },
     pom::{PomProof, pom_block_seed_h14, pom_pow_value_h3},
     pom_v5::{v5_pad_seed, verify_pom_proof_v5_container},
     tx::ScriptPublicKey,
 };
 use keryx_inference::{AiRequestPayload, AiResponder, AiResponsePayload, TraceCommitment};
-use keryx_verifiable_inference::{answer, opening, shape};
+use keryx_verifiable_inference::{answer, decision, opening, shape};
 use secp256k1::{Keypair, Message, SECP256K1, SecretKey};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::{self, BufRead, Read, Write};
 
-const MAX_LINE: u64 = 6 * 1024 * 1024;
+const MAX_LINE: u64 = 10 * 1024 * 1024;
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -49,6 +50,8 @@ struct Request {
     timestamp: u64,
     nonce: u64,
     daa: u64,
+    request_daa: u64,
+    accepted_daa: u64,
     target_le: String,
     proof: String,
 }
@@ -63,6 +66,33 @@ impl Drop for Identity {
     fn drop(&mut self) {
         self.secret.fill(0);
     }
+}
+
+struct Gates {
+    h15: u64,
+    h16: u64,
+    h18: u64,
+}
+
+fn gates(network: &str) -> Gates {
+    if network == "mainnet" {
+        Gates { h15: H15_ACTIVATION_DAA, h16: H16_ACTIVATION_DAA, h18: H18_ACTIVATION_DAA }
+    } else {
+        Gates {
+            h15: TESTNET_H15_ACTIVATION_DAA,
+            h16: TESTNET_H16_ACTIVATION_DAA,
+            h18: TESTNET_H18_ACTIVATION_DAA,
+        }
+    }
+}
+
+fn lineup_at(network: &str, daa: u64) -> Lineup {
+    if daa >= gates(network).h18 { Lineup::H18 } else { Lineup::H14 }
+}
+
+/// Audit rules of `tier` for a response accepted at `daa`, as the node folds them past H15.
+fn rules_at(network: &str, tier: u8, daa: u64) -> Option<TraceRules> {
+    trace_rules(tier, true, true, true, true, lineup_at(network, daa))
 }
 
 fn h32(s: &str) -> Result<[u8; 32], String> {
@@ -117,10 +147,13 @@ fn init(r: &Request) -> Result<(Identity, Value), String> {
         return Err("delegation certificate does not bind this payout to this escrow key".into());
     }
     let identity = miner_key(&ScriptPublicKey::new(0, script.into())).to_string();
-    let models: Vec<_> = service_tiers(true)
+    let models: Vec<_> = [(Lineup::H14, "h14"), (Lineup::H18, "h18")]
         .iter()
-        .enumerate()
-        .map(|(tier, t)| json!({"tier":tier,"model":hex::encode(t.model_id)}))
+        .flat_map(|(lineup, name)| {
+            lineup.tiers().iter().enumerate().map(move |(tier, t)| {
+                json!({"tier":tier,"model":hex::encode(t.model_id),"lineup":name})
+            })
+        })
         .collect();
     Ok((
         Identity {
@@ -131,6 +164,20 @@ fn init(r: &Request) -> Result<(Identity, Value), String> {
         },
         json!({"ok":true,"pubkey":hex::encode(pubkey),"identity":identity,"models":models}),
     ))
+}
+
+/// Tier of `req` in the lineup of `daa`, and whether that tier answers decisions.
+fn request_tier(network: &str, req: &AiRequestPayload, daa: u64) -> Result<(u8, bool), String> {
+    let tier = lineup_at(network, daa)
+        .tiers()
+        .iter()
+        .position(|t| t.model_id == req.model_id)
+        .ok_or("unsupported model")? as u8;
+    let is_decision = rules_at(network, tier, daa).is_some_and(|r| r.decision.is_some());
+    if (req.max_tokens == 0) != is_decision {
+        return Err("generation budget does not match the tier".into());
+    }
+    Ok((tier, is_decision))
 }
 
 fn request_payload(
@@ -150,11 +197,8 @@ fn request_payload(
 fn check(r: Request, id: &Identity) -> Result<Value, String> {
     match r.op.as_str() {
         "proof" => {
-            let (h15, h16) = if id.network == "mainnet" {
-                (H15_ACTIVATION_DAA, H16_ACTIVATION_DAA)
-            } else {
-                (TESTNET_H15_ACTIVATION_DAA, TESTNET_H16_ACTIVATION_DAA)
-            };
+            let Gates { h15, h16, .. } = gates(&id.network);
+            let lineup = lineup_at(&id.network, r.daa);
             if r.daa < h15 {
                 return Err("this verifier requires H15 PoM v5".into());
             }
@@ -165,7 +209,8 @@ fn check(r: Request, id: &Identity) -> Result<Value, String> {
             }
             let pph = h32(&r.pph)?;
             let target = h32(&r.target_le)?;
-            let tier = service_tiers(true)
+            let tier = lineup
+                .tiers()
                 .get(proof.tier as usize)
                 .ok_or("invalid PoM tier")?;
             let seed = pom_block_seed_h14(&pph, r.timestamp, r.nonce);
@@ -176,7 +221,7 @@ fn check(r: Request, id: &Identity) -> Result<Value, String> {
                 tier.chunks,
                 &tier.root,
                 &pad,
-                pom_v5_pad_tiles(proof.tier, r.daa >= h16),
+                pom_v5_pad_tiles(proof.tier, r.daa >= h16, lineup),
                 &target,
                 |s| pom_pow_value_h3(s, &pph),
             )
@@ -187,22 +232,37 @@ fn check(r: Request, id: &Identity) -> Result<Value, String> {
         }
         "request" => {
             let (req, opened) = request_payload(&r, id)?;
-            let tier = service_tiers(true)
-                .iter()
-                .position(|t| t.model_id == req.model_id)
-                .ok_or("unsupported model")?;
+            let (tier, is_decision) = request_tier(&id.network, &req, r.request_daa)?;
             Ok(
-                json!({"ok":true,"model":hex::encode(req.model_id),"tier":tier,"prompt":B64.encode(&opened.prompt),"prompt_len":opened.prompt.len(),"max_tokens":req.max_tokens,"reward":req.inference_reward.to_string()}),
+                json!({"ok":true,"model":hex::encode(req.model_id),"tier":tier,"decision":is_decision,"prompt":B64.encode(&opened.prompt),"prompt_len":opened.prompt.len(),"max_tokens":req.max_tokens,"reward":req.inference_reward.to_string()}),
             )
         }
         "answer" => {
             let (req, opened) = request_payload(&r, id)?;
+            let (_, is_decision) = request_tier(&id.network, &req, r.request_daa)?;
             let trace = TraceCommitment::from_bytes(&raw(&r.trace, 73)?)
                 .ok_or("invalid trace commitment")?;
             let plain = raw(&r.body, 65536)?;
             let (text, ids) = answer::decode(&plain).ok_or("answer lacks generated token IDs")?;
+            if is_decision {
+                if trace.stage != 2
+                    || !ids.is_empty()
+                    || decision::DecisionAnswer::decode(text).is_none()
+                    || trace.tokens_root != Some(decision::DecisionAnswer::commitment(text))
+                    || !decision::shape_ok(
+                        opened.prompt.len() as u32,
+                        text.len() as u32,
+                        req.max_tokens,
+                        trace.n_prompt,
+                        trace.n_pos,
+                    )
+                {
+                    return Err("decision answer or trace shape mismatch".into());
+                }
+            }
             let reported = B64.decode(r.text).map_err(|_| "invalid answer base64")?;
-            if text != reported
+            if is_decision {
+            } else if text != reported
                 || trace.stage != 2
                 || trace.tokens_root.is_none()
                 || trace.n_pos < trace.n_prompt
@@ -218,7 +278,7 @@ fn check(r: Request, id: &Identity) -> Result<Value, String> {
                 return Err("answer, token count or trace shape mismatch".into());
             }
             let generated: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
-            if trace.tokens_root != Some(*blake3::hash(&generated).as_bytes()) {
+            if !is_decision && trace.tokens_root != Some(*blake3::hash(&generated).as_bytes()) {
                 return Err("generated token commitment mismatch".into());
             }
             let request = h32(&r.request)?;
@@ -248,7 +308,7 @@ fn check(r: Request, id: &Identity) -> Result<Value, String> {
             Ok(json!({"ok":true,"payload":hex::encode(wire)}))
         }
         "opening" => {
-            let body = raw(&r.body, 2 * 1024 * 1024)?;
+            let body = raw(&r.body, 4 * 1024 * 1024)?;
             let response = h32(&r.response)?;
             let seed_block = h32(&r.seed_block)?;
             let mut hash = blake2b_simd::Params::new().hash_length(32).to_state();
@@ -260,14 +320,12 @@ fn check(r: Request, id: &Identity) -> Result<Value, String> {
                 return Err("node draw does not match retained chain block".into());
             }
             let (req, _) = request_payload(&r, id)?;
-            let tier = service_tiers(true)
+            let tier = lineup_at(&id.network, r.accepted_daa)
+                .tiers()
                 .iter()
                 .position(|t| t.model_id == req.model_id)
                 .ok_or("unsupported audit model")?;
-            let rules = keryx_consensus_core::config::params::trace_rules(
-                tier as u8, true, true, true, true,
-            )
-            .ok_or("no audit rules")?;
+            let rules = rules_at(&id.network, tier as u8, r.accepted_daa).ok_or("no audit rules")?;
             let resp = AiResponsePayload::deserialize(&raw(&r.signed_response, 65536)?)
                 .ok_or("invalid retained response")?;
             let responder = resp
@@ -285,7 +343,7 @@ fn check(r: Request, id: &Identity) -> Result<Value, String> {
                 return Err("retained response identity/signature mismatch".into());
             }
             let trace = resp.trace.as_ref().ok_or("retained response lacks trace")?;
-            if r.path.len() > 64 || r.pieces == 0 || r.pieces > 15 {
+            if r.path.len() > 64 || r.pieces == 0 || r.pieces > 255 {
                 return Err("invalid node draw metadata".into());
             }
             let previous = if r.previous_root.is_empty() {
@@ -297,6 +355,8 @@ fn check(r: Request, id: &Identity) -> Result<Value, String> {
             let mut payloads = Vec::new();
             let mut attention_root = None;
             let mut seen = 0u32;
+            let mut trace_parts = 0u8;
+            let mut sel_parts = 0u8;
             for body in bodies {
                 if body.len() < 33 || body[1..33] != response || !opening::is_audit_body(&body) {
                     return Err("invalid opening or response binding".into());
@@ -305,10 +365,35 @@ fn check(r: Request, id: &Identity) -> Result<Value, String> {
                 if piece & r.pieces == 0 {
                     continue;
                 }
-                if seen & piece != 0 {
-                    return Err("duplicate audit piece".into());
+                let trace_part = piece == audit::PIECE_TRACE as u32 && audit::is_chain_part(&body);
+                let sel_half = if piece == audit::PIECE_SEL as u32 { audit::sel_part_bits(&body) } else { None };
+                if trace_part || sel_half.is_some() {
+                    if !rules.chain_parts {
+                        return Err("partial piece before its rule".into());
+                    }
+                    if seen & piece != 0 {
+                        return Err("whole and partial audit piece".into());
+                    }
+                    let (done, bits) = if trace_part {
+                        (&mut trace_parts, audit::chain_part_bits(&body).ok_or("trace part indices")?)
+                    } else {
+                        (&mut sel_parts, sel_half.unwrap())
+                    };
+                    if *done & bits != 0 {
+                        return Err("duplicate audit part".into());
+                    }
+                    *done |= bits;
+                } else {
+                    if seen & piece != 0 {
+                        return Err("duplicate audit piece".into());
+                    }
+                    if (piece == audit::PIECE_TRACE as u32 && trace_parts != 0)
+                        || (piece == audit::PIECE_SEL as u32 && sel_parts != 0)
+                    {
+                        return Err("whole and partial audit piece".into());
+                    }
+                    seen |= piece;
                 }
-                seen |= piece;
                 if let Some(path) = opening::attn_path(&body)
                     && path != r.path
                 {
@@ -325,7 +410,7 @@ fn check(r: Request, id: &Identity) -> Result<Value, String> {
                     &r.path,
                     previous,
                 )?;
-                if piece == 2 {
+                if piece == audit::PIECE_ATTN as u32 {
                     attention_root = next;
                 }
                 let mut seeded =
@@ -354,13 +439,13 @@ fn check(r: Request, id: &Identity) -> Result<Value, String> {
     }
 }
 
-// Official miner v0.6.1 trace_seq::bundle wire layout, with additional bounds.
+// Official miner trace_seq::bundle wire layout, with additional bounds.
 fn unbundle(body: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     if body.first() != Some(&0xB0) {
         return Ok(vec![body.to_vec()]);
     }
     let n = *body.get(1).ok_or("truncated bundle")? as usize;
-    if n == 0 || n > 16 {
+    if n == 0 || n > 32 {
         return Err("invalid bundle count".into());
     }
     let mut offset = 2usize;

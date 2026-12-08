@@ -129,7 +129,7 @@ func (v *protocolVerifier) call(request any) (verifierResult, error) {
 	if err != nil {
 		return verifierResult{}, err
 	}
-	if len(raw) > 6*1024*1024-1 {
+	if len(raw) > 10*1024*1024-1 {
 		return verifierResult{}, fmt.Errorf("verifier request too large")
 	}
 	type result struct {
@@ -140,7 +140,7 @@ func (v *protocolVerifier) call(request any) (verifierResult, error) {
 	go func() {
 		r := result{}
 		if _, r.err = v.in.Write(append(raw, '\n')); r.err == nil {
-			line, err := readBoundedLine(v.out, 6*1024*1024)
+			line, err := readBoundedLine(v.out, 10*1024*1024)
 			r.err = err
 			if err == nil {
 				r.err = json.Unmarshal(line, &r.value)

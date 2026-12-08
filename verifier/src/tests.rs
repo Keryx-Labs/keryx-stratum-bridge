@@ -84,7 +84,7 @@ fn invalid_payout_and_key_files_are_refused() {
 
 fn sealed_answer(id: &Identity) -> (Request, keryx_inference::PrivateRequestSecret) {
     let (payload, secret) = keryx_inference::seal_request(
-        service_tiers(true)[2].model_id,
+        Lineup::H14.tiers()[2].model_id,
         16,
         100_000_000,
         1,
@@ -180,7 +180,7 @@ fn request_rejects_an_unlisted_recipient() {
     let id = fixture.identity();
     let another = keryx_inference::escrow_pubkey_of(&[3; 32]).unwrap();
     let (payload, _) = keryx_inference::seal_request(
-        service_tiers(true)[2].model_id,
+        Lineup::H14.tiers()[2].model_id,
         16,
         100_000_000,
         1,
@@ -243,4 +243,118 @@ fn unknown_json_fields_are_not_silently_ignored() {
     assert!(
         serde_json::from_str::<Request>(r#"{"op":"init","payout_override":"attacker"}"#).is_err()
     );
+}
+
+fn sealed_request(id: &Identity, tier: usize, max_tokens: u32) -> (Vec<u8>, keryx_inference::PrivateRequestSecret) {
+    let (payload, secret) = keryx_inference::seal_request(
+        Lineup::H18.tiers()[tier].model_id,
+        max_tokens,
+        100_000_000,
+        1,
+        b"Test prompt",
+        &[id.pubkey],
+    )
+    .unwrap();
+    (payload.serialize(), secret)
+}
+
+fn decision_answer(id: &Identity) -> (Request, Vec<u8>) {
+    let (payload, _) = sealed_request(id, 0, 0);
+    let plain = decision::DecisionAnswer { positions: vec![3, 6], scores: vec![1.5, -0.5] }.encode();
+    let trace = TraceCommitment {
+        trace_root: [5; 32],
+        n_prompt: 8,
+        n_pos: 8,
+        stage: 2,
+        tokens_root: Some(decision::DecisionAnswer::commitment(&plain)),
+    };
+    (
+        Request {
+            op: "answer".into(),
+            payload: hex::encode(payload),
+            request: hex::encode([8; 32]),
+            text: B64.encode(b"yes"),
+            body: hex::encode(answer::encode(&plain, &[])),
+            trace: hex::encode(trace.to_bytes()),
+            daa: TESTNET_H18_ACTIVATION_DAA + 10,
+            request_daa: TESTNET_H18_ACTIVATION_DAA + 5,
+            ..Default::default()
+        },
+        plain,
+    )
+}
+
+#[test]
+fn h18_decision_answer_is_signed_with_its_commitment() {
+    let fixture = Fixture::new();
+    let id = fixture.identity();
+    let (request, _) = decision_answer(&id);
+    let reply = check(request, &id).unwrap();
+    let response = AiResponsePayload::deserialize(&hex::decode(reply["payload"].as_str().unwrap()).unwrap()).unwrap();
+    assert!(response.responder.is_some());
+}
+
+#[test]
+fn h18_decision_answer_rejects_tampering() {
+    let fixture = Fixture::new();
+    let id = fixture.identity();
+    let (mut request, plain) = decision_answer(&id);
+    let mut other = plain.clone();
+    other[9] ^= 1;
+    request.body = hex::encode(answer::encode(&other, &[]));
+    assert!(check(request, &id).is_err());
+    let (mut request, plain) = decision_answer(&id);
+    request.body = hex::encode(answer::encode(&plain, &[42]));
+    assert!(check(request, &id).is_err());
+    let (mut request, _) = decision_answer(&id);
+    let mut trace = TraceCommitment::from_bytes(&hex::decode(&request.trace).unwrap()).unwrap();
+    trace.n_pos += 1;
+    request.trace = hex::encode(trace.to_bytes());
+    assert!(check(request, &id).is_err());
+}
+
+#[test]
+fn h18_generation_budget_must_match_the_tier() {
+    let fixture = Fixture::new();
+    let id = fixture.identity();
+    let ask = |tier: usize, max_tokens: u32| {
+        let (payload, _) = sealed_request(&id, tier, max_tokens);
+        check(
+            Request {
+                op: "request".into(),
+                payload: hex::encode(payload),
+                request_daa: TESTNET_H18_ACTIVATION_DAA,
+                ..Default::default()
+            },
+            &id,
+        )
+    };
+    let decision = ask(0, 0).unwrap();
+    assert_eq!((decision["tier"].as_u64(), decision["decision"].as_bool()), (Some(0), Some(true)));
+    assert!(ask(0, 16).is_err());
+    let text = ask(2, 16).unwrap();
+    assert_eq!((text["tier"].as_u64(), text["decision"].as_bool()), (Some(2), Some(false)));
+    assert!(ask(2, 0).is_err());
+}
+
+#[test]
+fn h18_text_answer_uses_the_h18_lineup() {
+    let fixture = Fixture::new();
+    let id = fixture.identity();
+    let (payload, _) = sealed_request(&id, 2, 16);
+    let (mut request, _) = sealed_answer(&id);
+    request.payload = hex::encode(payload);
+    request.request_daa = TESTNET_H18_ACTIVATION_DAA;
+    assert!(check(request, &id).is_ok());
+    let (mut request, _) = sealed_answer(&id);
+    request.request_daa = TESTNET_H18_ACTIVATION_DAA;
+    assert!(check(request, &id).is_err());
+}
+
+#[test]
+fn init_lists_both_lineups() {
+    let fixture = Fixture::new();
+    let (_, value) = init(&fixture.init).unwrap();
+    let models = value["models"].as_array().unwrap();
+    assert_eq!(models.len(), Lineup::H14.tiers().len() + Lineup::H18.tiers().len());
 }

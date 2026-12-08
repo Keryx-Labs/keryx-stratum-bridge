@@ -1370,8 +1370,8 @@ dependencies = [
 
 [[package]]
 name = "keryx-addresses"
-version = "1.6.7"
-source = "git+https://github.com/Keryx-Labs/keryx-node?rev=a69a1a08c0e49181eecafd6128695dd0d7c667e3#a69a1a08c0e49181eecafd6128695dd0d7c667e3"
+version = "1.6.9"
+source = "git+https://github.com/Keryx-Labs/keryx-node?rev=feeeaad8313c4947d9e8b72f1b1dd3414532af57#feeeaad8313c4947d9e8b72f1b1dd3414532af57"
 dependencies = [
  "borsh",
  "js-sys",
@@ -1403,8 +1403,8 @@ dependencies = [
 
 [[package]]
 name = "keryx-consensus-core"
-version = "1.6.7"
-source = "git+https://github.com/Keryx-Labs/keryx-node?rev=a69a1a08c0e49181eecafd6128695dd0d7c667e3#a69a1a08c0e49181eecafd6128695dd0d7c667e3"
+version = "1.6.9"
+source = "git+https://github.com/Keryx-Labs/keryx-node?rev=feeeaad8313c4947d9e8b72f1b1dd3414532af57#feeeaad8313c4947d9e8b72f1b1dd3414532af57"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -1444,8 +1444,8 @@ dependencies = [
 
 [[package]]
 name = "keryx-core"
-version = "1.6.7"
-source = "git+https://github.com/Keryx-Labs/keryx-node?rev=a69a1a08c0e49181eecafd6128695dd0d7c667e3#a69a1a08c0e49181eecafd6128695dd0d7c667e3"
+version = "1.6.9"
+source = "git+https://github.com/Keryx-Labs/keryx-node?rev=feeeaad8313c4947d9e8b72f1b1dd3414532af57#feeeaad8313c4947d9e8b72f1b1dd3414532af57"
 dependencies = [
  "anyhow",
  "cfg-if",
@@ -1464,8 +1464,8 @@ dependencies = [
 
 [[package]]
 name = "keryx-hashes"
-version = "1.6.7"
-source = "git+https://github.com/Keryx-Labs/keryx-node?rev=a69a1a08c0e49181eecafd6128695dd0d7c667e3#a69a1a08c0e49181eecafd6128695dd0d7c667e3"
+version = "1.6.9"
+source = "git+https://github.com/Keryx-Labs/keryx-node?rev=feeeaad8313c4947d9e8b72f1b1dd3414532af57#feeeaad8313c4947d9e8b72f1b1dd3414532af57"
 dependencies = [
  "blake2b_simd",
  "borsh",
@@ -1483,8 +1483,8 @@ dependencies = [
 
 [[package]]
 name = "keryx-inference"
-version = "1.6.7"
-source = "git+https://github.com/Keryx-Labs/keryx-node?rev=a69a1a08c0e49181eecafd6128695dd0d7c667e3#a69a1a08c0e49181eecafd6128695dd0d7c667e3"
+version = "1.6.9"
+source = "git+https://github.com/Keryx-Labs/keryx-node?rev=feeeaad8313c4947d9e8b72f1b1dd3414532af57#feeeaad8313c4947d9e8b72f1b1dd3414532af57"
 dependencies = [
  "candle-core",
  "chacha20poly1305",
@@ -1498,8 +1498,8 @@ dependencies = [
 
 [[package]]
 name = "keryx-math"
-version = "1.6.7"
-source = "git+https://github.com/Keryx-Labs/keryx-node?rev=a69a1a08c0e49181eecafd6128695dd0d7c667e3#a69a1a08c0e49181eecafd6128695dd0d7c667e3"
+version = "1.6.9"
+source = "git+https://github.com/Keryx-Labs/keryx-node?rev=feeeaad8313c4947d9e8b72f1b1dd3414532af57#feeeaad8313c4947d9e8b72f1b1dd3414532af57"
 dependencies = [
  "borsh",
  "faster-hex",
@@ -1518,16 +1518,16 @@ dependencies = [
 
 [[package]]
 name = "keryx-merkle"
-version = "1.6.7"
-source = "git+https://github.com/Keryx-Labs/keryx-node?rev=a69a1a08c0e49181eecafd6128695dd0d7c667e3#a69a1a08c0e49181eecafd6128695dd0d7c667e3"
+version = "1.6.9"
+source = "git+https://github.com/Keryx-Labs/keryx-node?rev=feeeaad8313c4947d9e8b72f1b1dd3414532af57#feeeaad8313c4947d9e8b72f1b1dd3414532af57"
 dependencies = [
  "keryx-hashes",
 ]
 
 [[package]]
 name = "keryx-muhash"
-version = "1.6.7"
-source = "git+https://github.com/Keryx-Labs/keryx-node?rev=a69a1a08c0e49181eecafd6128695dd0d7c667e3#a69a1a08c0e49181eecafd6128695dd0d7c667e3"
+version = "1.6.9"
+source = "git+https://github.com/Keryx-Labs/keryx-node?rev=feeeaad8313c4947d9e8b72f1b1dd3414532af57#feeeaad8313c4947d9e8b72f1b1dd3414532af57"
 dependencies = [
  "keryx-hashes",
  "keryx-math",
@@ -1537,8 +1537,8 @@ dependencies = [
 
 [[package]]
 name = "keryx-txscript-errors"
-version = "1.6.7"
-source = "git+https://github.com/Keryx-Labs/keryx-node?rev=a69a1a08c0e49181eecafd6128695dd0d7c667e3#a69a1a08c0e49181eecafd6128695dd0d7c667e3"
+version = "1.6.9"
+source = "git+https://github.com/Keryx-Labs/keryx-node?rev=feeeaad8313c4947d9e8b72f1b1dd3414532af57#feeeaad8313c4947d9e8b72f1b1dd3414532af57"
 dependencies = [
  "secp256k1",
  "thiserror 1.0.69",
@@ -1546,8 +1546,8 @@ dependencies = [
 
 [[package]]
 name = "keryx-utils"
-version = "1.6.7"
-source = "git+https://github.com/Keryx-Labs/keryx-node?rev=a69a1a08c0e49181eecafd6128695dd0d7c667e3#a69a1a08c0e49181eecafd6128695dd0d7c667e3"
+version = "1.6.9"
+source = "git+https://github.com/Keryx-Labs/keryx-node?rev=feeeaad8313c4947d9e8b72f1b1dd3414532af57#feeeaad8313c4947d9e8b72f1b1dd3414532af57"
 dependencies = [
  "arc-swap",
  "async-channel 2.5.0",
@@ -1576,8 +1576,8 @@ dependencies = [
 
 [[package]]
 name = "keryx-verifiable-inference"
-version = "1.6.7"
-source = "git+https://github.com/Keryx-Labs/keryx-node?rev=a69a1a08c0e49181eecafd6128695dd0d7c667e3#a69a1a08c0e49181eecafd6128695dd0d7c667e3"
+version = "1.6.9"
+source = "git+https://github.com/Keryx-Labs/keryx-node?rev=feeeaad8313c4947d9e8b72f1b1dd3414532af57#feeeaad8313c4947d9e8b72f1b1dd3414532af57"
 dependencies = [
  "blake3",
  "libm",
