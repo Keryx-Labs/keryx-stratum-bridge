@@ -28,6 +28,15 @@ const maxServiceTasks = 1024
 // Request horizon + audit span + maximum H16 opening backlog, from the pinned node.
 const serviceRetentionDAA = 72_000 + 270_000 + 36_000
 
+// pendingRequestHorizonDAA mirrors the node's SERVICE_LEDGER_HORIZON_DAA.
+const pendingRequestHorizonDAA = 72_000
+
+// requestOpen reports whether a node await status admits an answer; a zero window end means
+// the request is pending and its audit is not armed yet.
+func requestOpen(window uint64, present bool, daa uint64) bool {
+	return present && (window == 0 || window > daa)
+}
+
 type relayTask struct {
 	ID              string                   `json:"id"`
 	Payload         string                   `json:"payload"` // encrypted on-chain request, never the plaintext prompt
@@ -481,7 +490,7 @@ func (s *serviceRelay) dispatchLocked() error {
 	}
 	for _, h := range keys {
 		t := s.state.Tasks[h]
-		if s.active[h] <= s.daa || t.ResponseID != "" {
+		if w, ok := s.active[h]; !requestOpen(w, ok, s.daa) || t.ResponseID != "" {
 			continue
 		}
 		v, err := s.verifier.call(map[string]any{"op": "request", "payload": t.Payload, "request_daa": t.DAA})
@@ -552,7 +561,7 @@ func (s *serviceRelay) submitLocked() error {
 			delete(s.lastSubmit, id)
 			continue
 		}
-		if p.Kind == "response" && s.active[p.Task] <= s.daa {
+		if w, ok := s.active[p.Task]; p.Kind == "response" && !requestOpen(w, ok, s.daa) {
 			continue
 		}
 		if p.Kind == "opening" && (t.Draw == nil || p.Digest != openingKey(t.Draw)) {
@@ -622,13 +631,17 @@ func (s *serviceRelay) HandleAnswer(ctx *gostratum.StratumContext, event gostrat
 		return relayError(ctx, event, 46, "node obligation check unavailable")
 	}
 	var deadline uint64
+	awaited := false
 	for _, r := range ledger.AwaitedRequests {
 		if r.RequestHash == t.ID {
-			deadline = r.WindowEndDaa
+			deadline, awaited = r.WindowEndDaa, true
 		}
 	}
-	if deadline <= ledger.VirtualDaaScore {
+	if !requestOpen(deadline, awaited, ledger.VirtualDaaScore) {
 		return relayError(ctx, event, 21, "request is not currently awaited")
+	}
+	if deadline == 0 {
+		deadline = t.DAA + pendingRequestHorizonDAA
 	}
 	extBytes, _ := json.Marshal(event.Params[5])
 	var ext struct {

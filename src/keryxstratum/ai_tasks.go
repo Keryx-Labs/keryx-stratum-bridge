@@ -10,7 +10,7 @@ import (
 	"github.com/kaspanet/kaspad/app/appmessage"
 )
 
-const subnetworkAiRequest   = "0300000000000000000000000000000000000000"
+const subnetworkAiRequest = "0300000000000000000000000000000000000000"
 const subnetworkAiChallenge = "0500000000000000000000000000000000000000"
 
 // TinyLlamaModelIDHex is the default challenge model (sha256(weights)).
@@ -98,10 +98,10 @@ func extractAiTask(tx *appmessage.RPCTransaction) *AiTask {
 	if tx.VerboseData != nil && tx.VerboseData.TransactionID != "" && len(tx.Outputs) > 1 {
 		escrow := tx.Outputs[1]
 		if escrow != nil && escrow.ScriptPublicKey != nil {
-			task.AiRequestTxID    = tx.VerboseData.TransactionID
-			task.EscrowSPKHex     = escrow.ScriptPublicKey.Script
+			task.AiRequestTxID = tx.VerboseData.TransactionID
+			task.EscrowSPKHex = escrow.ScriptPublicKey.Script
 			task.EscrowSPKVersion = escrow.ScriptPublicKey.Version
-			task.EscrowAmount     = escrow.Amount
+			task.EscrowAmount = escrow.Amount
 		}
 	}
 

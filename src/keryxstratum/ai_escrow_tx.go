@@ -201,23 +201,23 @@ func computeSighash(
 	payloadHash := [32]byte{}
 
 	h := newH()
-	writeU16LE(h, 0)         // tx.version
+	writeU16LE(h, 0) // tx.version
 	h.Write(prevOutHash)
 	h.Write(seqsHash)
 	h.Write(sigopsHash)
-	h.Write(txID[:])                             // prev_outpoint.transaction_id
-	writeU32LE(h, outputIndex)                   // prev_outpoint.index
-	writeU16LE(h, 0)                             // utxo spk version
-	writeU64LE(h, uint64(len(escrowScript)))     // write_var_bytes len
-	h.Write(escrowScript)                        // write_var_bytes data
-	writeU64LE(h, escrowAmount)                  // utxo.amount
-	writeU64LE(h, challengeWindowBlocksEscrow)   // input.sequence
-	h.Write([]byte{1})                           // input.sig_op_count
+	h.Write(txID[:])                           // prev_outpoint.transaction_id
+	writeU32LE(h, outputIndex)                 // prev_outpoint.index
+	writeU16LE(h, 0)                           // utxo spk version
+	writeU64LE(h, uint64(len(escrowScript)))   // write_var_bytes len
+	h.Write(escrowScript)                      // write_var_bytes data
+	writeU64LE(h, escrowAmount)                // utxo.amount
+	writeU64LE(h, challengeWindowBlocksEscrow) // input.sequence
+	h.Write([]byte{1})                         // input.sig_op_count
 	h.Write(outsHash)
-	writeU64LE(h, 0)                             // tx.lock_time
-	h.Write(make([]byte, 20))                    // subnetwork_id (NATIVE)
-	writeU64LE(h, 0)                             // tx.gas
-	h.Write(payloadHash[:])                      // payload_hash
+	writeU64LE(h, 0)          // tx.lock_time
+	h.Write(make([]byte, 20)) // subnetwork_id (NATIVE)
+	writeU64LE(h, 0)          // tx.gas
+	h.Write(payloadHash[:])   // payload_hash
 	h.Write([]byte{sigHashAll})
 
 	var result [32]byte

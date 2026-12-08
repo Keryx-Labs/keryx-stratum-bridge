@@ -1,8 +1,8 @@
 //! Opening checks adapted from Keryx node feeeaad8 (v1.6.9), consensus/core/src/collateral.rs.
 //! Keep this small adapter in sync when changing the pinned consensus dependency.
+pub use keryx_consensus_core::collateral::{chain_part_bits, opening_body_piece, sel_part_bits};
 use keryx_consensus_core::config::params::TraceRules;
 use keryx_inference::TraceCommitment;
-pub use keryx_consensus_core::collateral::{chain_part_bits, opening_body_piece, sel_part_bits};
 
 pub const PIECE_TRACE: u8 = 1;
 pub const PIECE_ATTN: u8 = 2;
@@ -194,11 +194,17 @@ fn trace_part_valid(
         }
     }
     match &part.prefix {
-        Some(pp) => {
-            chain::verify_chain_prefix_point(&rules.ctx, cc, pc, &resp, seed, &audit.request_hash, pp)
-                .map(|_| ())
-                .map_err(|_| "prefix point")
-        }
+        Some(pp) => chain::verify_chain_prefix_point(
+            &rules.ctx,
+            cc,
+            pc,
+            &resp,
+            seed,
+            &audit.request_hash,
+            pp,
+        )
+        .map(|_| ())
+        .map_err(|_| "prefix point"),
         None => Ok(()),
     }
 }
@@ -250,7 +256,10 @@ fn resid_opening_valid(
     if &op.response_txid != txid {
         return Err("response id mismatch");
     }
-    let cc = rules.chain.as_ref().ok_or("residual piece before its rule")?;
+    let cc = rules
+        .chain
+        .as_ref()
+        .ok_or("residual piece before its rule")?;
     let trace_root = split_trace_root(rules, audit, &op.roots)?;
     let resp = verify::ResponseCtx {
         trace_root,
@@ -278,7 +287,10 @@ fn recur_opening_valid(
     if &op.response_txid != txid {
         return Err("response id mismatch");
     }
-    let cc = rules.chain.as_ref().ok_or("recurrence without stage-2 rules")?;
+    let cc = rules
+        .chain
+        .as_ref()
+        .ok_or("recurrence without stage-2 rules")?;
     recur::verify_recur_point(&rules.ctx, cc, &resp_ctx(audit), seed, &op)
         .map_err(|_| "recurrent point")
 }
@@ -362,7 +374,10 @@ fn comp_opening_valid(
     if &op.response_txid != txid {
         return Err("response id mismatch");
     }
-    let cc = rules.chain.as_ref().ok_or("compressed row without its rules")?;
+    let cc = rules
+        .chain
+        .as_ref()
+        .ok_or("compressed row without its rules")?;
     dsv41::verify_comp_point(&rules.ctx, cc, &resp_ctx(audit), seed, &op)
         .map_err(|_| "compressed row point")
 }
@@ -385,7 +400,10 @@ fn engram_opening_valid(
     if &op.response_txid != txid {
         return Err("response id mismatch");
     }
-    let cc = rules.chain.as_ref().ok_or("n-gram lookup without its rules")?;
+    let cc = rules
+        .chain
+        .as_ref()
+        .ok_or("n-gram lookup without its rules")?;
     engram::verify_engram_point(&rules.ctx, cc, &resp_ctx(audit), seed, &op)
         .map_err(|_| "n-gram lookup point")
 }
@@ -406,7 +424,10 @@ fn attn_opening_valid(
         Some(p) => (&p.path[..], Some(&p.root)),
         None => (&[][..], None),
     };
-    let cc = rules.chain.as_ref().ok_or("attention without stage-2 rules")?;
+    let cc = rules
+        .chain
+        .as_ref()
+        .ok_or("attention without stage-2 rules")?;
     let resp = resp_ctx(audit);
     if let Some(op) = CompAttnOpening::decode(&inner) {
         if &op.response_txid != txid {

@@ -245,7 +245,11 @@ fn unknown_json_fields_are_not_silently_ignored() {
     );
 }
 
-fn sealed_request(id: &Identity, tier: usize, max_tokens: u32) -> (Vec<u8>, keryx_inference::PrivateRequestSecret) {
+fn sealed_request(
+    id: &Identity,
+    tier: usize,
+    max_tokens: u32,
+) -> (Vec<u8>, keryx_inference::PrivateRequestSecret) {
     let (payload, secret) = keryx_inference::seal_request(
         Lineup::H18.tiers()[tier].model_id,
         max_tokens,
@@ -260,7 +264,11 @@ fn sealed_request(id: &Identity, tier: usize, max_tokens: u32) -> (Vec<u8>, kery
 
 fn decision_answer(id: &Identity) -> (Request, Vec<u8>) {
     let (payload, _) = sealed_request(id, 0, 0);
-    let plain = decision::DecisionAnswer { positions: vec![3, 6], scores: vec![1.5, -0.5] }.encode();
+    let plain = decision::DecisionAnswer {
+        positions: vec![3, 6],
+        scores: vec![1.5, -0.5],
+    }
+    .encode();
     let trace = TraceCommitment {
         trace_root: [5; 32],
         n_prompt: 8,
@@ -290,7 +298,9 @@ fn h18_decision_answer_is_signed_with_its_commitment() {
     let id = fixture.identity();
     let (request, _) = decision_answer(&id);
     let reply = check(request, &id).unwrap();
-    let response = AiResponsePayload::deserialize(&hex::decode(reply["payload"].as_str().unwrap()).unwrap()).unwrap();
+    let response =
+        AiResponsePayload::deserialize(&hex::decode(reply["payload"].as_str().unwrap()).unwrap())
+            .unwrap();
     assert!(response.responder.is_some());
 }
 
@@ -330,10 +340,16 @@ fn h18_generation_budget_must_match_the_tier() {
         )
     };
     let decision = ask(0, 0).unwrap();
-    assert_eq!((decision["tier"].as_u64(), decision["decision"].as_bool()), (Some(0), Some(true)));
+    assert_eq!(
+        (decision["tier"].as_u64(), decision["decision"].as_bool()),
+        (Some(0), Some(true))
+    );
     assert!(ask(0, 16).is_err());
     let text = ask(2, 16).unwrap();
-    assert_eq!((text["tier"].as_u64(), text["decision"].as_bool()), (Some(2), Some(false)));
+    assert_eq!(
+        (text["tier"].as_u64(), text["decision"].as_bool()),
+        (Some(2), Some(false))
+    );
     assert!(ask(2, 0).is_err());
 }
 
@@ -356,5 +372,8 @@ fn init_lists_both_lineups() {
     let fixture = Fixture::new();
     let (_, value) = init(&fixture.init).unwrap();
     let models = value["models"].as_array().unwrap();
-    assert_eq!(models.len(), Lineup::H14.tiers().len() + Lineup::H18.tiers().len());
+    assert_eq!(
+        models.len(),
+        Lineup::H14.tiers().len() + Lineup::H18.tiers().len()
+    );
 }

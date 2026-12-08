@@ -8,9 +8,9 @@ use keryx_consensus_core::{
         miner_key, opening_signature_message, responder_signature_message, verify_escrow_delegation,
     },
     config::params::{
-        H15_ACTIVATION_DAA, H16_ACTIVATION_DAA, H18_ACTIVATION_DAA, Lineup, TESTNET_H15_ACTIVATION_DAA,
-        TESTNET_H16_ACTIVATION_DAA, TESTNET_H18_ACTIVATION_DAA, TraceRules, pom_v5_pad_tiles,
-        trace_rules,
+        H15_ACTIVATION_DAA, H16_ACTIVATION_DAA, H18_ACTIVATION_DAA, Lineup,
+        TESTNET_H15_ACTIVATION_DAA, TESTNET_H16_ACTIVATION_DAA, TESTNET_H18_ACTIVATION_DAA,
+        TraceRules, pom_v5_pad_tiles, trace_rules,
     },
     pom::{PomProof, pom_block_seed_h14, pom_pow_value_h3},
     pom_v5::{v5_pad_seed, verify_pom_proof_v5_container},
@@ -76,7 +76,11 @@ struct Gates {
 
 fn gates(network: &str) -> Gates {
     if network == "mainnet" {
-        Gates { h15: H15_ACTIVATION_DAA, h16: H16_ACTIVATION_DAA, h18: H18_ACTIVATION_DAA }
+        Gates {
+            h15: H15_ACTIVATION_DAA,
+            h16: H16_ACTIVATION_DAA,
+            h18: H18_ACTIVATION_DAA,
+        }
     } else {
         Gates {
             h15: TESTNET_H15_ACTIVATION_DAA,
@@ -87,7 +91,11 @@ fn gates(network: &str) -> Gates {
 }
 
 fn lineup_at(network: &str, daa: u64) -> Lineup {
-    if daa >= gates(network).h18 { Lineup::H18 } else { Lineup::H14 }
+    if daa >= gates(network).h18 {
+        Lineup::H18
+    } else {
+        Lineup::H14
+    }
 }
 
 /// Audit rules of `tier` for a response accepted at `daa`, as the node folds them past H15.
@@ -150,9 +158,9 @@ fn init(r: &Request) -> Result<(Identity, Value), String> {
     let models: Vec<_> = [(Lineup::H14, "h14"), (Lineup::H18, "h18")]
         .iter()
         .flat_map(|(lineup, name)| {
-            lineup.tiers().iter().enumerate().map(move |(tier, t)| {
-                json!({"tier":tier,"model":hex::encode(t.model_id),"lineup":name})
-            })
+            lineup.tiers().iter().enumerate().map(
+                move |(tier, t)| json!({"tier":tier,"model":hex::encode(t.model_id),"lineup":name}),
+            )
         })
         .collect();
     Ok((
@@ -325,7 +333,8 @@ fn check(r: Request, id: &Identity) -> Result<Value, String> {
                 .iter()
                 .position(|t| t.model_id == req.model_id)
                 .ok_or("unsupported audit model")?;
-            let rules = rules_at(&id.network, tier as u8, r.accepted_daa).ok_or("no audit rules")?;
+            let rules =
+                rules_at(&id.network, tier as u8, r.accepted_daa).ok_or("no audit rules")?;
             let resp = AiResponsePayload::deserialize(&raw(&r.signed_response, 65536)?)
                 .ok_or("invalid retained response")?;
             let responder = resp
@@ -366,7 +375,11 @@ fn check(r: Request, id: &Identity) -> Result<Value, String> {
                     continue;
                 }
                 let trace_part = piece == audit::PIECE_TRACE as u32 && audit::is_chain_part(&body);
-                let sel_half = if piece == audit::PIECE_SEL as u32 { audit::sel_part_bits(&body) } else { None };
+                let sel_half = if piece == audit::PIECE_SEL as u32 {
+                    audit::sel_part_bits(&body)
+                } else {
+                    None
+                };
                 if trace_part || sel_half.is_some() {
                     if !rules.chain_parts {
                         return Err("partial piece before its rule".into());
@@ -375,7 +388,10 @@ fn check(r: Request, id: &Identity) -> Result<Value, String> {
                         return Err("whole and partial audit piece".into());
                     }
                     let (done, bits) = if trace_part {
-                        (&mut trace_parts, audit::chain_part_bits(&body).ok_or("trace part indices")?)
+                        (
+                            &mut trace_parts,
+                            audit::chain_part_bits(&body).ok_or("trace part indices")?,
+                        )
                     } else {
                         (&mut sel_parts, sel_half.unwrap())
                     };

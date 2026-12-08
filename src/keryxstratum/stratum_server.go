@@ -162,7 +162,7 @@ func ListenAndServe(cfg BridgeConfig) error {
 	shareHandler.service = service
 	monitor := newStrikeMonitor(cfg.RPCServer, verifier.identity.Pubkey, verifier.identity.Identity, func() (bool, error) {
 		info, err := ksApi.keryxd.GetInfo()
-		return err == nil && info.IsSynced, err
+		return err == nil && (info.IsSynced || cfg.MineWhenNotSynced), err
 	})
 	shareHandler.strikes = monitor
 	handlers := gostratum.DefaultHandlers()

@@ -17,8 +17,8 @@ const (
 	nIn, nH1, nH2, nOut = 32, 256, 128, 32
 	heL1, heL2, heL3    = int64(256), int64(90), int64(128)
 
-	lcgMul  uint64 = 6_364_136_223_846_793_005
-	lcgAdd  uint64 = 1_442_695_040_888_963_407
+	lcgMul   uint64 = 6_364_136_223_846_793_005
+	lcgAdd   uint64 = 1_442_695_040_888_963_407
 	layerMul uint64 = 0xDEADBEEFCAFE1337
 )
 

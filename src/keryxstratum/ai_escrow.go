@@ -18,15 +18,15 @@ const (
 	// challengeWindowBlocksEscrow must match Rust CHALLENGE_WINDOW_BLOCKS (36 000).
 	challengeWindowBlocksEscrow uint64 = 36_000
 	// escrowClaimBuffer guards against OP_CSV blue-score lag (same +10 as Rust).
-	escrowClaimBuffer uint64 = 10
-	escrowClaimInterval       = 30 * time.Second
+	escrowClaimBuffer   uint64 = 10
+	escrowClaimInterval        = 30 * time.Second
 	// claimTxFee matches Rust CLAIM_FEE_SOMPI.
-	claimTxFee          uint64 = 30_000_000
-	orphanRetryCooldown uint64 = 100
+	claimTxFee           uint64 = 30_000_000
+	orphanRetryCooldown  uint64 = 100
 	seqLockRetryCooldown uint64 = 20
-	maxOrphanRetries    uint8  = 10
-	escrowStateFile            = "escrow_state.json"
-	escrowKeyFile              = "escrow.key"
+	maxOrphanRetries     uint8  = 10
+	escrowStateFile             = "escrow_state.json"
+	escrowKeyFile               = "escrow.key"
 )
 
 // EscrowEntry mirrors keryx-miner/src/escrow.rs EscrowEntry.

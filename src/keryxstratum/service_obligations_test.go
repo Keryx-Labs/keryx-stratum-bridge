@@ -128,3 +128,22 @@ func TestRetainedAttentionRootsMigrateWithoutDiscardingCommitments(t *testing.T)
 		})
 	}
 }
+
+func TestUnarmedPendingRequestIsOpen(t *testing.T) {
+	cases := []struct {
+		window  uint64
+		present bool
+		want    bool
+	}{
+		{0, true, true},
+		{0, false, false},
+		{120, true, true},
+		{100, true, false},
+		{90, true, false},
+	}
+	for _, c := range cases {
+		if got := requestOpen(c.window, c.present, 100); got != c.want {
+			t.Errorf("requestOpen(%d, %v, 100) = %v, want %v", c.window, c.present, got, c.want)
+		}
+	}
+}
