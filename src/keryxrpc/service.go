@@ -22,6 +22,22 @@ func (c *Client) SubmitServiceTransaction(subnetwork, payload string) (string, e
 	return r.TransactionId, nil
 }
 
+// SubmitTransaction submits a signed transaction and returns its ID.
+func (c *Client) SubmitTransaction(tx *keryxwire.RpcTransaction) (string, error) {
+	msg, err := c.roundTrip(&keryxwire.KaspadMessage{Payload: &keryxwire.KaspadMessage_SubmitTransactionRequest{SubmitTransactionRequest: &keryxwire.SubmitTransactionRequestMessage{Transaction: tx}}})
+	if err != nil {
+		return "", err
+	}
+	r := msg.GetSubmitTransactionResponse()
+	if r == nil {
+		return "", fmt.Errorf("unexpected submit-transaction response")
+	}
+	if r.Error != nil {
+		return "", fmt.Errorf("node transaction rejected: %s", r.Error.Message)
+	}
+	return r.TransactionId, nil
+}
+
 func (c *Client) GetCurrentNetwork() (string, error) {
 	msg, err := c.roundTrip(&keryxwire.KaspadMessage{Payload: &keryxwire.KaspadMessage_GetCurrentNetworkRequest{GetCurrentNetworkRequest: &keryxwire.GetCurrentNetworkRequestMessage{}}})
 	if err != nil {

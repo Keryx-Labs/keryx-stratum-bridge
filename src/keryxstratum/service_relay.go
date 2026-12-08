@@ -83,30 +83,35 @@ type chainPoint struct {
 	DAA  uint64 `json:"daa"`
 }
 type relayState struct {
-	Version  int                   `json:"version"`
-	Escrow   string                `json:"escrow"`
-	Identity string                `json:"identity"`
-	Cursor   string                `json:"cursor"`
-	Tasks    map[string]*relayTask `json:"tasks"`
-	Pending  map[string]*relayTX   `json:"pending"`
-	Chain    []chainPoint          `json:"chain"`
+	Version  int                      `json:"version"`
+	Escrow   string                   `json:"escrow"`
+	Identity string                   `json:"identity"`
+	Cursor   string                   `json:"cursor"`
+	Tasks    map[string]*relayTask    `json:"tasks"`
+	Pending  map[string]*relayTX      `json:"pending"`
+	Chain    []chainPoint             `json:"chain"`
+	Escrows  map[string]*escrowOutput `json:"escrows,omitempty"`
+	Backfill *escrowBackfill          `json:"backfill,omitempty"`
 }
 
 type serviceRelay struct {
-	mu         sync.Mutex
-	api        *KeryxApi
-	rpc        *keryxrpc.Client // independent stream: service polling does not queue behind shares
-	verifier   *protocolVerifier
-	clients    *clientListener
-	path       string
-	state      relayState
-	active     map[string]uint64
-	closed     map[string]bool
-	lastSent   map[string]time.Time
-	lastSubmit map[string]time.Time
-	seenAt     map[string]time.Time
-	sentAt     map[string]time.Time
-	answeredAt map[string]time.Time
+	mu          sync.Mutex
+	api         *KeryxApi
+	rpc         *keryxrpc.Client // independent stream: service polling does not queue behind shares
+	verifier    *protocolVerifier
+	clients     *clientListener
+	path        string
+	state       relayState
+	active      map[string]uint64
+	closed      map[string]bool
+	lastSent    map[string]time.Time
+	lastSubmit  map[string]time.Time
+	seenAt      map[string]time.Time
+	sentAt      map[string]time.Time
+	answeredAt  map[string]time.Time
+	lastClaim   time.Time
+	backfillDAA uint64
+	claimLimit  int
 	// drawSeen counts the consecutive polls that listed the same draw of a response.
 	drawSeen map[string]drawSighting
 	// lastRequest is the most recently observed request, shown by the dashboard.
@@ -305,6 +310,7 @@ func (s *serviceRelay) scanChainLocked(header *w.RpcBlockHeader) error {
 		if err := s.observeLocked(current); err != nil {
 			return err
 		}
+		s.recordEscrowLocked(current)
 		// Requests may be in a merged block, rather than in the selected-chain block.
 		for _, merged := range current.VerboseData.MergeSetBluesHashes {
 			if merged == hash {
@@ -480,6 +486,9 @@ func (s *serviceRelay) poll() error {
 	if err = s.submitLocked(); err != nil {
 		return err
 	}
+	s.backfillEscrowsLocked()
+	s.claimLocked()
+	s.pruneEscrowsLocked()
 	return s.dispatchLocked()
 }
 

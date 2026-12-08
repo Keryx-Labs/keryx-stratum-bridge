@@ -1394,6 +1394,7 @@ dependencies = [
  "keryx-addresses",
  "keryx-consensus-core",
  "keryx-inference",
+ "keryx-txscript",
  "keryx-verifiable-inference",
  "secp256k1",
  "serde",
@@ -1536,6 +1537,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "keryx-txscript"
+version = "1.6.9"
+source = "git+https://github.com/Keryx-Labs/keryx-node?rev=feeeaad8313c4947d9e8b72f1b1dd3414532af57#feeeaad8313c4947d9e8b72f1b1dd3414532af57"
+dependencies = [
+ "blake2b_simd",
+ "borsh",
+ "cfg-if",
+ "hexplay",
+ "indexmap",
+ "itertools 0.13.0",
+ "keryx-addresses",
+ "keryx-consensus-core",
+ "keryx-hashes",
+ "keryx-txscript-errors",
+ "keryx-utils",
+ "keryx-wasm-core",
+ "log",
+ "parking_lot",
+ "rand 0.8.8",
+ "secp256k1",
+ "serde",
+ "serde-wasm-bindgen",
+ "serde_json",
+ "sha2",
+ "smallvec",
+ "thiserror 1.0.69",
+ "wasm-bindgen",
+ "workflow-wasm",
+]
+
+[[package]]
 name = "keryx-txscript-errors"
 version = "1.6.9"
 source = "git+https://github.com/Keryx-Labs/keryx-node?rev=feeeaad8313c4947d9e8b72f1b1dd3414532af57#feeeaad8313c4947d9e8b72f1b1dd3414532af57"
@@ -1581,6 +1613,18 @@ source = "git+https://github.com/Keryx-Labs/keryx-node?rev=feeeaad8313c4947d9e8b
 dependencies = [
  "blake3",
  "libm",
+]
+
+[[package]]
+name = "keryx-wasm-core"
+version = "1.6.9"
+source = "git+https://github.com/Keryx-Labs/keryx-node?rev=feeeaad8313c4947d9e8b72f1b1dd3414532af57#feeeaad8313c4947d9e8b72f1b1dd3414532af57"
+dependencies = [
+ "faster-hex",
+ "hexplay",
+ "js-sys",
+ "wasm-bindgen",
+ "workflow-wasm",
 ]
 
 [[package]]

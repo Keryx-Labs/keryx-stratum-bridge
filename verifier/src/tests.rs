@@ -377,3 +377,132 @@ fn init_lists_both_lineups() {
         Lineup::H14.tiers().len() + Lineup::H18.tiers().len()
     );
 }
+
+mod escrow_claim {
+    use super::*;
+    use crate::claim::{self, ClaimInput};
+    use keryx_consensus_core::{
+        collateral::SERVICE_BOND_CSV_WINDOW_BLOCKS, hashing::sighash::SigHashReusedValuesUnsync,
+        tx::PopulatedTransaction,
+    };
+    use keryx_txscript::{SigCacheKey, TxScriptEngine, caches::Cache};
+
+    fn inputs(n: usize) -> Vec<ClaimInput> {
+        (0..n)
+            .map(|i| ClaimInput {
+                txid: hex::encode([i as u8 + 1; 32]),
+                index: 1,
+                amount: 100_000_000,
+                daa: 1_000,
+            })
+            .collect()
+    }
+
+    fn verify(
+        tx: &keryx_consensus_core::tx::Transaction,
+        entries: Vec<keryx_consensus_core::tx::UtxoEntry>,
+    ) -> bool {
+        let populated = PopulatedTransaction::new(tx, entries);
+        let reused = SigHashReusedValuesUnsync::new();
+        let cache = Cache::<SigCacheKey, bool>::new(16);
+        (0..tx.inputs.len()).all(|i| {
+            TxScriptEngine::from_transaction_input(
+                &populated,
+                &tx.inputs[i],
+                i,
+                &populated.entries[i],
+                &reused,
+                &cache,
+            )
+            .execute()
+            .is_ok()
+        })
+    }
+
+    #[test]
+    fn escrow_script_matches_the_coinbase_layout() {
+        let script = claim::escrow_script(&[0x11; 32], SERVICE_BOND_CSV_WINDOW_BLOCKS).unwrap();
+        let mut expected = vec![0x03, 0xc0, 0x15, 0x0c, 0xb1, 0x20];
+        expected.extend_from_slice(&[0x11; 32]);
+        expected.push(0xac);
+        assert_eq!(script.script(), &expected[..]);
+        assert_eq!(script.version(), 0);
+    }
+
+    #[test]
+    fn claim_passes_the_consensus_script_engine() {
+        let fixture = Fixture::new();
+        let id = fixture.identity();
+        let (tx, entries) = claim::build(
+            &id.pair,
+            &id.payout_script,
+            &inputs(3),
+            SERVICE_BOND_CSV_WINDOW_BLOCKS,
+        )
+        .unwrap();
+        assert_eq!(
+            tx.outputs[0].value,
+            3 * 100_000_000 - claim::CLAIM_FEE_SOMPI
+        );
+        assert!(verify(&tx, entries));
+    }
+
+    #[test]
+    fn tampered_or_early_claims_fail_the_script_engine() {
+        let fixture = Fixture::new();
+        let id = fixture.identity();
+        let (mut tx, entries) = claim::build(
+            &id.pair,
+            &id.payout_script,
+            &inputs(2),
+            SERVICE_BOND_CSV_WINDOW_BLOCKS,
+        )
+        .unwrap();
+        tx.inputs[1].signature_script[10] ^= 1;
+        assert!(!verify(&tx, entries));
+        let (mut tx, entries) = claim::build(
+            &id.pair,
+            &id.payout_script,
+            &inputs(1),
+            SERVICE_BOND_CSV_WINDOW_BLOCKS,
+        )
+        .unwrap();
+        tx.inputs[0].sequence = SERVICE_BOND_CSV_WINDOW_BLOCKS - 1;
+        assert!(!verify(&tx, entries));
+    }
+
+    #[test]
+    fn claim_rejects_empty_oversized_and_unfunded_batches() {
+        let fixture = Fixture::new();
+        let id = fixture.identity();
+        assert!(
+            claim::build(
+                &id.pair,
+                &id.payout_script,
+                &[],
+                SERVICE_BOND_CSV_WINDOW_BLOCKS
+            )
+            .is_err()
+        );
+        assert!(
+            claim::build(
+                &id.pair,
+                &id.payout_script,
+                &inputs(claim::MAX_CLAIM_INPUTS + 1),
+                SERVICE_BOND_CSV_WINDOW_BLOCKS
+            )
+            .is_err()
+        );
+        let mut small = inputs(1);
+        small[0].amount = claim::CLAIM_FEE_SOMPI;
+        assert!(
+            claim::build(
+                &id.pair,
+                &id.payout_script,
+                &small,
+                SERVICE_BOND_CSV_WINDOW_BLOCKS
+            )
+            .is_err()
+        );
+    }
+}

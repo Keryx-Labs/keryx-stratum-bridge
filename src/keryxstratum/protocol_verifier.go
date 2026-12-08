@@ -30,7 +30,22 @@ type verifierResult struct {
 	PromptLen     uint32   `json:"prompt_len"`
 	MaxTokens     uint32   `json:"max_tokens"`
 	Reward        string   `json:"reward"`
-	Models        []struct {
+	EscrowScript  string   `json:"escrow_script"`
+	EscrowCsv     uint64   `json:"escrow_csv"`
+	Txid          string   `json:"txid"`
+	ClaimInputs   []struct {
+		Txid            string `json:"txid"`
+		Index           uint32 `json:"index"`
+		SignatureScript string `json:"signature_script"`
+		Sequence        uint64 `json:"sequence"`
+		SigOpCount      uint32 `json:"sig_op_count"`
+	} `json:"claim_inputs"`
+	ClaimOutputs []struct {
+		Amount  uint64 `json:"amount"`
+		Version uint32 `json:"version"`
+		Script  string `json:"script"`
+	} `json:"claim_outputs"`
+	Models []struct {
 		Tier  uint32 `json:"tier"`
 		Model string `json:"model"`
 	} `json:"models"`

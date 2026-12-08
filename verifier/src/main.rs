@@ -1,5 +1,6 @@
 //! Local, bounded protocol verifier. Secrets never appear in a request or response.
 mod audit;
+mod claim;
 #[cfg(test)]
 mod tests;
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
@@ -54,6 +55,8 @@ struct Request {
     accepted_daa: u64,
     target_le: String,
     proof: String,
+    inputs: Vec<claim::ClaimInput>,
+    csv: u64,
 }
 
 struct Identity {
@@ -61,6 +64,7 @@ struct Identity {
     pair: Keypair,
     pubkey: [u8; 32],
     network: String,
+    payout_script: ScriptPublicKey,
 }
 impl Drop for Identity {
     fn drop(&mut self) {
@@ -154,7 +158,12 @@ fn init(r: &Request) -> Result<(Identity, Value), String> {
     if !verify_escrow_delegation(0, &script, &pubkey, &cert) {
         return Err("delegation certificate does not bind this payout to this escrow key".into());
     }
-    let identity = miner_key(&ScriptPublicKey::new(0, script.into())).to_string();
+    let payout_script = ScriptPublicKey::new(0, script.into());
+    let identity = miner_key(&payout_script).to_string();
+    let escrow_script = claim::escrow_script(
+        &pubkey,
+        keryx_consensus_core::collateral::SERVICE_BOND_CSV_WINDOW_BLOCKS,
+    )?;
     let models: Vec<_> = [(Lineup::H14, "h14"), (Lineup::H18, "h18")]
         .iter()
         .flat_map(|(lineup, name)| {
@@ -169,8 +178,11 @@ fn init(r: &Request) -> Result<(Identity, Value), String> {
             pair,
             pubkey,
             network: r.network.clone(),
+            payout_script,
         },
-        json!({"ok":true,"pubkey":hex::encode(pubkey),"identity":identity,"models":models}),
+        json!({"ok":true,"pubkey":hex::encode(pubkey),"identity":identity,"models":models,
+            "escrow_script":hex::encode(escrow_script.script()),
+            "escrow_csv":keryx_consensus_core::collateral::SERVICE_BOND_CSV_WINDOW_BLOCKS}),
     ))
 }
 
@@ -449,6 +461,26 @@ fn check(r: Request, id: &Identity) -> Result<Value, String> {
             }
             Ok(
                 json!({"ok":true,"payloads":payloads,"attention_root":attention_root.map(hex::encode)}),
+            )
+        }
+        "claim" => {
+            let (tx, _) = claim::build(&id.pair, &id.payout_script, &r.inputs, r.csv)?;
+            let inputs: Vec<_> = tx
+                .inputs
+                .iter()
+                .map(|i| json!({"txid":i.previous_outpoint.transaction_id.to_string(),"index":i.previous_outpoint.index,
+                    "signature_script":hex::encode(&i.signature_script),"sequence":i.sequence,"sig_op_count":i.sig_op_count}))
+                .collect();
+            let outputs: Vec<_> = tx
+                .outputs
+                .iter()
+                .map(|o| {
+                    json!({"amount":o.value,"version":o.script_public_key.version(),
+                    "script":hex::encode(o.script_public_key.script())})
+                })
+                .collect();
+            Ok(
+                json!({"ok":true,"txid":tx.id().to_string(),"claim_inputs":inputs,"claim_outputs":outputs}),
             )
         }
         _ => Err("unsupported operation".into()),

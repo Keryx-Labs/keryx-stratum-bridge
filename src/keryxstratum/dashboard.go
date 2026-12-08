@@ -194,6 +194,7 @@ type inferenceView struct {
 	sent       time.Time
 	answered   time.Time
 	answeredOK bool
+	escrow     escrowView
 }
 
 func (s *serviceRelay) view() (inferenceView, bool) {
@@ -215,6 +216,7 @@ func (s *serviceRelay) view() (inferenceView, bool) {
 			v.openings++
 		}
 	}
+	v.escrow = s.escrowViewLocked()
 	v.lastID = s.lastRequest
 	v.observed, v.sent, v.answered = s.seenAt[s.lastRequest], s.sentAt[s.lastRequest], s.answeredAt[s.lastRequest]
 	return v, true
@@ -228,6 +230,8 @@ type dashboard struct {
 	ring    *logRing
 	start   time.Time
 	synced  func() bool
+	// netHash returns the network hashrate in GH/s, or 0 when unknown.
+	netHash func() float64
 	last    inferenceView
 	stop    chan struct{}
 	done    chan struct{}
@@ -369,6 +373,15 @@ func (d *dashboard) draw() {
 	rows, total := d.workers()
 	standing := d.strikes.snapshot()
 	synced := d.synced == nil || d.synced()
+	var network float64
+	if d.netHash != nil {
+		network = d.netHash()
+	}
+	netText, shareText := "--", "--"
+	if network > 0 {
+		netText = formatHashrate(network)
+		shareText = fmt.Sprintf("%.3f %%", 100*total.rate/network)
+	}
 
 	f := &frame{w: w}
 	nodeText, nodeCol := "Synced", colOK
@@ -393,6 +406,7 @@ func (d *dashboard) draw() {
 	left := []seg{
 		{" Keryx Stratum Bridge " + version + " ", colAccent},
 		{"│ ", colMuted}, {formatHashrate(total.rate) + "  ", colOK},
+		{"│ Net ", colMuted}, {netText + "  ", colText},
 		{"│ Node ", colMuted}, {nodeText + "  ", nodeCol},
 		{"│ AI ", colMuted}, {serviceText + "  ", serviceCol},
 		{"│ Strike ", colMuted}, {strikeText + "  ", strikeCol},
@@ -416,6 +430,8 @@ func (d *dashboard) draw() {
 	}
 	lcol = append(lcol, header("BRIDGE", leftW))
 	lcol = append(lcol, metric("Hashrate", formatHashrate(total.rate), colOK, leftW))
+	lcol = append(lcol, metric("Network hashrate", netText, colText, leftW))
+	lcol = append(lcol, metric("Network share", shareText, colText, leftW))
 	lcol = append(lcol, metric("Shares A/S/I", fmt.Sprintf("%d / %d / %d", total.acc, total.stale, total.inv), colText, leftW))
 	lcol = append(lcol, metric("Blocks", fmt.Sprint(total.blk), colBright, leftW))
 	lcol = append(lcol, metric("Uptime", formatAge(time.Since(d.start)), colText, leftW))
@@ -434,6 +450,8 @@ func (d *dashboard) draw() {
 	} else {
 		lcol = append(lcol, metric("Strikes", "unavailable", colWarn, leftW))
 	}
+	lcol = append(lcol, metric("Escrow locked", fmt.Sprintf("%.2f KRX (%d outputs, %d mature)", float64(inf.escrow.lockedSompi)/1e8, inf.escrow.tracked, inf.escrow.mature), colText, leftW))
+	lcol = append(lcol, metric("Escrow claimed", fmt.Sprintf("%.2f KRX (%d in flight)", float64(inf.escrow.claimedSompi)/1e8, inf.escrow.inFlight), colText, leftW))
 	lcol = append(lcol, metric("Requests kept", fmt.Sprint(inf.requests), colText, leftW))
 	lcol = append(lcol, metric("Audits open", fmt.Sprint(inf.audits), colText, leftW))
 	lcol = append(lcol, metric("Unconfirmed tx", fmt.Sprintf("%d answers / %d openings", inf.responses, inf.openings), colText, leftW))

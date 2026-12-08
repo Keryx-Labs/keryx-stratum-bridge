@@ -60,6 +60,8 @@ type BridgeConfig struct {
 	MinHoldingKRX float64 `yaml:"min_holding_krx"`
 	// Block tasks are unscheduled on the pinned networks; only zero is accepted.
 	BlockTaskActivationDAA uint64 `yaml:"block_task_activation_daa"`
+	// EscrowBackfillDAA makes the bridge look for its escrow outputs in chain blocks down to this DAA.
+	EscrowBackfillDAA uint64 `yaml:"escrow_backfill_daa"`
 	// DisableTUI prints plain logs instead of the terminal dashboard.
 	DisableTUI bool `yaml:"disable_tui"`
 	// MineWhenNotSynced serves work from a node that reports itself unsynced (test networks).
@@ -177,6 +179,7 @@ func ListenAndServe(cfg BridgeConfig) error {
 		return err
 	}
 	service.clients = clientHandler
+	service.backfillDAA = cfg.EscrowBackfillDAA
 	shareHandler.service = service
 	monitor := newStrikeMonitor(cfg.RPCServer, verifier.identity.Pubkey, verifier.identity.Identity, func() (bool, error) {
 		info, err := ksApi.keryxd.GetInfo()
@@ -243,6 +246,21 @@ func ListenAndServe(cfg BridgeConfig) error {
 				synced, checked = err == nil && info.IsSynced, time.Now()
 			}
 			return synced
+		}
+		var netMu sync.Mutex
+		var netGHs float64
+		var netChecked time.Time
+		dash.netHash = func() float64 {
+			netMu.Lock()
+			defer netMu.Unlock()
+			if time.Since(netChecked) > 5*time.Second {
+				netChecked = time.Now()
+				if info, err := ksApi.keryxd.GetBlockDAGInfo(); err == nil {
+					// Same formula as the explorer: difficulty × 2 hashes × 10 blocks per second.
+					netGHs = info.Difficulty * 2 * 10 / 1e9
+				}
+			}
+			return netGHs
 		}
 		dash.Start()
 		defer dash.Stop()

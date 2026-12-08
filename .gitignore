@@ -42,3 +42,5 @@ worker-tokens.json
 /work/
 /bin/
 /verifier/target/
+/cmd/keryxbridge/secrets/
+/cmd/keryxbridge/state/
