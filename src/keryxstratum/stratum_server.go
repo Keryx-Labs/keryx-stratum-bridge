@@ -4,9 +4,12 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"github.com/mattn/go-isatty"
+	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -16,7 +19,7 @@ import (
 	"go.uber.org/zap/zapcore"
 )
 
-const version = "v1.2.0-h15-h16"
+const version = "v1.3.0-h18"
 const minBlockWaitTime = 500 * time.Millisecond
 
 type BridgeConfig struct {
@@ -57,21 +60,30 @@ type BridgeConfig struct {
 	MinHoldingKRX float64 `yaml:"min_holding_krx"`
 	// Block tasks are unscheduled on the pinned networks; only zero is accepted.
 	BlockTaskActivationDAA uint64 `yaml:"block_task_activation_daa"`
+	// DisableTUI prints plain logs instead of the terminal dashboard.
+	DisableTUI bool `yaml:"disable_tui"`
 	// MineWhenNotSynced serves work from a node that reports itself unsynced (test networks).
 	MineWhenNotSynced bool `yaml:"mine_when_not_synced"`
 	// SkipModelIPFSCheck accepts declared models without the IPFS weight check (test networks).
 	SkipModelIPFSCheck bool `yaml:"skip_model_ipfs_check"`
 }
 
-func configureZap(cfg BridgeConfig) (*zap.SugaredLogger, func()) {
+func configureZap(cfg BridgeConfig, ring *logRing) (*zap.SugaredLogger, func()) {
 	pe := zap.NewProductionEncoderConfig()
 	pe.EncodeTime = zapcore.RFC3339TimeEncoder
 	fileEncoder := zapcore.NewJSONEncoder(pe)
-	consoleEncoder := zapcore.NewConsoleEncoder(pe)
+	ce := zap.NewDevelopmentEncoderConfig()
+	ce.EncodeTime = zapcore.TimeEncoderOfLayout("15:04:05")
+	ce.EncodeLevel = zapcore.CapitalColorLevelEncoder
+	ce.EncodeCaller = nil
+	ce.CallerKey = ""
+	var console zapcore.Core = zapcore.NewCore(zapcore.NewConsoleEncoder(ce), zapcore.AddSync(colorable.NewColorableStdout()), zap.InfoLevel)
+	if ring != nil {
+		console = &ringCore{LevelEnabler: zap.InfoLevel, ring: ring}
+	}
 
 	if !cfg.UseLogFile {
-		return zap.New(zapcore.NewCore(consoleEncoder,
-			zapcore.AddSync(colorable.NewColorableStdout()), zap.InfoLevel)).Sugar(), func() {}
+		return zap.New(console).Sugar(), func() {}
 	}
 
 	logFile, err := os.OpenFile("bridge.log", os.O_CREATE|os.O_APPEND|os.O_RDWR, 0600)
@@ -80,7 +92,7 @@ func configureZap(cfg BridgeConfig) (*zap.SugaredLogger, func()) {
 	}
 	core := zapcore.NewTee(
 		zapcore.NewCore(fileEncoder, zapcore.AddSync(logFile), zap.InfoLevel),
-		zapcore.NewCore(consoleEncoder, zapcore.AddSync(colorable.NewColorableStdout()), zap.InfoLevel),
+		console,
 	)
 	return zap.New(core).Sugar(), func() { logFile.Close() }
 }
@@ -104,7 +116,13 @@ func ListenAndServe(cfg BridgeConfig) error {
 		return err
 	}
 	defer verifier.Close()
-	logger, logCleanup := configureZap(cfg)
+	var ring *logRing
+	if !cfg.DisableTUI && isatty.IsTerminal(os.Stdout.Fd()) {
+		ring = newLogRing(1000)
+		log.SetOutput(ring)
+		log.SetFlags(0)
+	}
+	logger, logCleanup := configureZap(cfg, ring)
 	defer logCleanup()
 	var tlsConfig *tls.Config
 	if cfg.TLSCertFile != "" {
@@ -212,7 +230,23 @@ func ListenAndServe(cfg BridgeConfig) error {
 	if err := ksApi.Start(ctx, func() { clientHandler.NewBlockAvailable(ksApi) }); err != nil {
 		return err
 	}
-	if cfg.PrintStats {
+	if ring != nil {
+		dash := newDashboard(cfg, ring)
+		dash.sh, dash.service, dash.strikes = shareHandler, service, monitor
+		var syncMu sync.Mutex
+		synced, checked := true, time.Time{}
+		dash.synced = func() bool {
+			syncMu.Lock()
+			defer syncMu.Unlock()
+			if time.Since(checked) > 5*time.Second {
+				info, err := ksApi.keryxd.GetInfo()
+				synced, checked = err == nil && info.IsSynced, time.Now()
+			}
+			return synced
+		}
+		dash.Start()
+		defer dash.Stop()
+	} else if cfg.PrintStats {
 		go shareHandler.startStatsThread()
 	}
 	return gostratum.NewListener(gostratum.StratumListenerConfig{Port: cfg.StratumPort, HandlerMap: handlers, StateGenerator: MiningStateGenerator, ClientListener: clientHandler, Logger: logger.Desugar(), TLSConfig: tlsConfig, MaxConnections: cfg.MaxConnections}).Listen(ctx)

@@ -21,6 +21,7 @@ func main() {
 	blockwait := flag.Duration("blockwait", 500*time.Millisecond, "minimum template refresh interval")
 	mindiff := flag.Uint("mindiff", 4, "share difficulty")
 	extranonce := flag.Uint("extranonce", 0, "extranonce size in bytes")
+	tui := flag.Bool("tui", true, "terminal dashboard when attached to a terminal")
 	flag.Parse()
 	absolute, err := filepath.Abs(*configPath)
 	if err != nil {
@@ -54,6 +55,8 @@ func main() {
 			cfg.MinShareDiff = *mindiff
 		case "extranonce":
 			cfg.ExtranonceSize = *extranonce
+		case "tui":
+			cfg.DisableTUI = !*tui
 		}
 	})
 	base := filepath.Dir(absolute)
