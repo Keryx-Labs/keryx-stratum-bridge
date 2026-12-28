@@ -17,8 +17,11 @@ use keryx_txscript::{
 use secp256k1::{Keypair, Message, SECP256K1};
 use serde::Deserialize;
 
-/// Flat fee of one claim transaction, as paid by the official miner.
-pub const CLAIM_FEE_SOMPI: u64 = 30_000_000;
+/// Fee of a claim transaction with one output: 100 sompi per gram, 0.003 KRX at least.
+pub const fn claim_fee_sompi(inputs: usize) -> u64 {
+    let fee = 100 * (100 + 1_120 * inputs as u64 + 420);
+    if fee < 300_000 { 300_000 } else { fee }
+}
 /// Most escrow outputs one claim transaction spends.
 pub const MAX_CLAIM_INPUTS: usize = 87;
 
@@ -78,10 +81,11 @@ pub fn build(
             script.clone(),
             input.daa,
             true,
+            None,
         ));
     }
     let amount = total
-        .checked_sub(CLAIM_FEE_SOMPI)
+        .checked_sub(claim_fee_sompi(inputs.len()))
         .filter(|&a| a > 0)
         .ok_or("escrow amount does not cover the claim fee")?;
     let mut tx = Transaction::new(

@@ -1,4 +1,4 @@
-//! Opening checks adapted from Keryx node feeeaad8 (v1.6.9), consensus/core/src/collateral.rs.
+//! Opening checks adapted from Keryx node f62cca4f (v1.7.0), consensus/core/src/collateral.rs.
 //! Keep this small adapter in sync when changing the pinned consensus dependency.
 pub use keryx_consensus_core::collateral::{chain_part_bits, opening_body_piece, sel_part_bits};
 use keryx_consensus_core::config::params::TraceRules;

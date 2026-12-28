@@ -6,18 +6,22 @@ mod tests;
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use keryx_consensus_core::{
     collateral::{
-        miner_key, opening_signature_message, responder_signature_message, verify_escrow_delegation,
+        miner_key, opening_signature_message, responder_signature_message, strike_key,
+        verify_escrow_delegation,
     },
     config::params::{
-        H15_ACTIVATION_DAA, H16_ACTIVATION_DAA, H18_ACTIVATION_DAA, Lineup,
-        TESTNET_H15_ACTIVATION_DAA, TESTNET_H16_ACTIVATION_DAA, TESTNET_H18_ACTIVATION_DAA,
-        TraceRules, pom_v5_pad_tiles, trace_rules,
+        CONTEXT_OVERHEAD_TOKENS, H15_ACTIVATION_DAA, H16_ACTIVATION_DAA, H18_ACTIVATION_DAA,
+        H19_ACTIVATION_DAA, Lineup, TESTNET_H15_ACTIVATION_DAA, TESTNET_H16_ACTIVATION_DAA,
+        TESTNET_H18_ACTIVATION_DAA, TESTNET_H19_ACTIVATION_DAA, TraceRules, pom_v5_pad_tiles,
+        trace_rules,
     },
     pom::{PomProof, pom_block_seed_h14, pom_pow_value_h3},
     pom_v5::{v5_pad_seed, verify_pom_proof_v5_container},
     tx::ScriptPublicKey,
 };
-use keryx_inference::{AiRequestPayload, AiResponder, AiResponsePayload, TraceCommitment};
+use keryx_inference::{
+    AiRequestPayload, AiResponder, AiResponsePayload, PrivateRequestEnvelope, TraceCommitment,
+};
 use keryx_verifiable_inference::{answer, decision, opening, shape};
 use secp256k1::{Keypair, Message, SECP256K1, SecretKey};
 use serde::Deserialize;
@@ -26,6 +30,11 @@ use sha2::{Digest, Sha256};
 use std::io::{self, BufRead, Read, Write};
 
 const MAX_LINE: u64 = 10 * 1024 * 1024;
+/// Largest sealed prompt a request carries in parts.
+const MAX_SEALED_PROMPT: usize =
+    keryx_inference::MAX_PROMPT_PARTS * keryx_inference::PROMPT_PART_LEN;
+const MAX_PLAIN_ANSWER: usize = 512 * 1024;
+const COMPRESSED_MAGIC: [u8; 4] = [0x00, b'K', b'Z', 0x01];
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -36,6 +45,7 @@ struct Request {
     payout: String,
     cert: String,
     payload: String,
+    sealed: String,
     request: String,
     text: String,
     trace: String,
@@ -76,6 +86,7 @@ struct Gates {
     h15: u64,
     h16: u64,
     h18: u64,
+    h19: u64,
 }
 
 fn gates(network: &str) -> Gates {
@@ -84,18 +95,23 @@ fn gates(network: &str) -> Gates {
             h15: H15_ACTIVATION_DAA,
             h16: H16_ACTIVATION_DAA,
             h18: H18_ACTIVATION_DAA,
+            h19: H19_ACTIVATION_DAA,
         }
     } else {
         Gates {
             h15: TESTNET_H15_ACTIVATION_DAA,
             h16: TESTNET_H16_ACTIVATION_DAA,
             h18: TESTNET_H18_ACTIVATION_DAA,
+            h19: TESTNET_H19_ACTIVATION_DAA,
         }
     }
 }
 
 fn lineup_at(network: &str, daa: u64) -> Lineup {
-    if daa >= gates(network).h18 {
+    let gates = gates(network);
+    if daa >= gates.h19 {
+        Lineup::H19
+    } else if daa >= gates.h18 {
         Lineup::H18
     } else {
         Lineup::H14
@@ -104,7 +120,9 @@ fn lineup_at(network: &str, daa: u64) -> Lineup {
 
 /// Audit rules of `tier` for a response accepted at `daa`, as the node folds them past H15.
 fn rules_at(network: &str, tier: u8, daa: u64) -> Option<TraceRules> {
-    trace_rules(tier, true, true, true, true, lineup_at(network, daa))
+    let lineup = lineup_at(network, daa);
+    trace_rules(tier, true, true, true, true, lineup)
+        .map(|rules| rules.with_h19(lineup == Lineup::H19))
 }
 
 fn h32(s: &str) -> Result<[u8; 32], String> {
@@ -159,12 +177,20 @@ fn init(r: &Request) -> Result<(Identity, Value), String> {
         return Err("delegation certificate does not bind this payout to this escrow key".into());
     }
     let payout_script = ScriptPublicKey::new(0, script.into());
-    let identity = miner_key(&payout_script).to_string();
+    let miner = miner_key(&payout_script);
+    let strike_keys: Vec<_> = (0..Lineup::H19.tiers().len() as u8)
+        .map(|tier| strike_key(&miner, tier).to_string())
+        .collect();
     let escrow_script = claim::escrow_script(
         &pubkey,
         keryx_consensus_core::collateral::SERVICE_BOND_CSV_WINDOW_BLOCKS,
     )?;
-    let models: Vec<_> = [(Lineup::H14, "h14"), (Lineup::H18, "h18")]
+    let lineups = [
+        (Lineup::H14, "h14"),
+        (Lineup::H18, "h18"),
+        (Lineup::H19, "h19"),
+    ];
+    let models: Vec<_> = lineups
         .iter()
         .flat_map(|(lineup, name)| {
             lineup.tiers().iter().enumerate().map(
@@ -180,7 +206,8 @@ fn init(r: &Request) -> Result<(Identity, Value), String> {
             network: r.network.clone(),
             payout_script,
         },
-        json!({"ok":true,"pubkey":hex::encode(pubkey),"identity":identity,"models":models,
+        json!({"ok":true,"pubkey":hex::encode(pubkey),"identity":miner.to_string(),"models":models,
+            "strike_keys":strike_keys,"first_contact_daa":gates(&r.network).h19,
             "escrow_script":hex::encode(escrow_script.script()),
             "escrow_csv":keryx_consensus_core::collateral::SERVICE_BOND_CSV_WINDOW_BLOCKS}),
     ))
@@ -200,18 +227,77 @@ fn request_tier(network: &str, req: &AiRequestPayload, daa: u64) -> Result<(u8, 
     Ok((tier, is_decision))
 }
 
-fn request_payload(
-    r: &Request,
-    id: &Identity,
-) -> Result<(AiRequestPayload, keryx_inference::OpenedRequest), String> {
-    let req = AiRequestPayload::deserialize(&raw(&r.payload, 65536)?)
+fn request_payload(r: &Request) -> Result<(AiRequestPayload, PrivateRequestEnvelope), String> {
+    let limit = keryx_inference::MAX_AI_REQUEST_PAYLOAD_LEN_H19;
+    let req = AiRequestPayload::deserialize(&raw(&r.payload, limit)?)
         .ok_or("invalid AiRequest payload")?;
     if !req.is_private() {
         return Err("H15/H16 requires a sealed request".into());
     }
-    let opened = keryx_inference::open_request(&req, &id.secret)
-        .map_err(|_| "request cannot be opened by this escrow key")?;
-    Ok((req, opened))
+    let envelope = PrivateRequestEnvelope::parse(&req.prompt).map_err(|_| "invalid envelope")?;
+    Ok((req, envelope))
+}
+
+fn open_payload(
+    r: &Request,
+    id: &Identity,
+    req: &AiRequestPayload,
+    envelope: &PrivateRequestEnvelope,
+) -> Result<keryx_inference::OpenedRequest, String> {
+    if envelope.split.is_some() {
+        let sealed = raw(&r.sealed, MAX_SEALED_PROMPT)?;
+        keryx_inference::open_request_parts(req, &sealed, &id.secret)
+    } else {
+        keryx_inference::open_request(req, &id.secret)
+    }
+    .map_err(|_| "request cannot be opened by this escrow key".into())
+}
+
+/// Whether a trace of `n_prompt` and `n_pos` positions fits the request, by the rules of `lineup`.
+fn shape_fits(
+    lineup: Lineup,
+    is_decision: bool,
+    prompt_tokens: Option<u32>,
+    prompt_len: u32,
+    answer_len: u32,
+    max_tokens: u32,
+    trace: &TraceCommitment,
+) -> bool {
+    let max_positions = if lineup == Lineup::H19 {
+        shape::MAX_TRACE_POSITIONS_H19
+    } else {
+        shape::MAX_TRACE_POSITIONS
+    };
+    let mut prompt_len = prompt_len;
+    if let Some(tokens) = prompt_tokens {
+        if trace.n_prompt > tokens.saturating_add(CONTEXT_OVERHEAD_TOKENS) {
+            return false;
+        }
+        prompt_len = prompt_len.min(tokens.saturating_mul(shape::PROMPT_BYTES_PER_POSITION));
+    }
+    let fits = if is_decision {
+        decision::shape_ok_within
+    } else {
+        shape::shape_ok_within
+    };
+    fits(
+        max_positions,
+        prompt_len,
+        answer_len,
+        max_tokens,
+        trace.n_prompt,
+        trace.n_pos,
+    )
+}
+
+/// `plain` deflated behind the marker readers inflate, when that is shorter.
+fn compress_answer(plain: Vec<u8>) -> Vec<u8> {
+    let mut enc =
+        flate2::write::DeflateEncoder::new(COMPRESSED_MAGIC.to_vec(), flate2::Compression::best());
+    match enc.write_all(&plain).and_then(|_| enc.finish()) {
+        Ok(out) if out.len() < plain.len() => out,
+        _ => plain,
+    }
 }
 
 fn check(r: Request, id: &Identity) -> Result<Value, String> {
@@ -251,31 +337,54 @@ fn check(r: Request, id: &Identity) -> Result<Value, String> {
             )
         }
         "request" => {
-            let (req, opened) = request_payload(&r, id)?;
+            let (req, envelope) = request_payload(&r)?;
             let (tier, is_decision) = request_tier(&id.network, &req, r.request_daa)?;
+            if envelope.split.is_some() && r.sealed.is_empty() {
+                envelope
+                    .recipient_index(&id.pubkey)
+                    .ok_or("request cannot be opened by this escrow key")?;
+                return Ok(
+                    json!({"ok":true,"split":true,"model":hex::encode(req.model_id),"tier":tier}),
+                );
+            }
+            let opened = open_payload(&r, id, &req, &envelope)?;
             Ok(
                 json!({"ok":true,"model":hex::encode(req.model_id),"tier":tier,"decision":is_decision,"prompt":B64.encode(&opened.prompt),"prompt_len":opened.prompt.len(),"max_tokens":req.max_tokens,"reward":req.inference_reward.to_string()}),
             )
         }
         "answer" => {
-            let (req, opened) = request_payload(&r, id)?;
+            let (req, envelope) = request_payload(&r)?;
+            let opened = open_payload(&r, id, &req, &envelope)?;
             let (_, is_decision) = request_tier(&id.network, &req, r.request_daa)?;
+            let first_contact = r.daa >= gates(&id.network).h19;
+            let fits = |text: &[u8], trace: &TraceCommitment| {
+                shape_fits(
+                    lineup_at(&id.network, r.request_daa),
+                    is_decision,
+                    envelope.prompt_tokens,
+                    opened.prompt.len() as u32,
+                    text.len() as u32,
+                    req.max_tokens,
+                    trace,
+                )
+            };
             let trace = TraceCommitment::from_bytes(&raw(&r.trace, 73)?)
                 .ok_or("invalid trace commitment")?;
-            let plain = raw(&r.body, 65536)?;
+            let plain = raw(
+                &r.body,
+                if first_contact {
+                    MAX_PLAIN_ANSWER
+                } else {
+                    65536
+                },
+            )?;
             let (text, ids) = answer::decode(&plain).ok_or("answer lacks generated token IDs")?;
             if is_decision {
                 if trace.stage != 2
                     || !ids.is_empty()
                     || decision::DecisionAnswer::decode(text).is_none()
                     || trace.tokens_root != Some(decision::DecisionAnswer::commitment(text))
-                    || !decision::shape_ok(
-                        opened.prompt.len() as u32,
-                        text.len() as u32,
-                        req.max_tokens,
-                        trace.n_prompt,
-                        trace.n_pos,
-                    )
+                    || !fits(text, &trace)
                 {
                     return Err("decision answer or trace shape mismatch".into());
                 }
@@ -287,13 +396,7 @@ fn check(r: Request, id: &Identity) -> Result<Value, String> {
                 || trace.tokens_root.is_none()
                 || trace.n_pos < trace.n_prompt
                 || ids.len() != (trace.n_pos - trace.n_prompt) as usize
-                || !shape::shape_ok(
-                    opened.prompt.len() as u32,
-                    text.len() as u32,
-                    req.max_tokens,
-                    trace.n_prompt,
-                    trace.n_pos,
-                )
+                || !fits(text, &trace)
             {
                 return Err("answer, token count or trace shape mismatch".into());
             }
@@ -302,15 +405,24 @@ fn check(r: Request, id: &Identity) -> Result<Value, String> {
                 return Err("generated token commitment mismatch".into());
             }
             let request = h32(&r.request)?;
+            let n_tokens = ids.len() as u32;
+            let (plain, max_body) = match (first_contact, is_decision) {
+                (true, false) => (
+                    compress_answer(plain),
+                    keryx_inference::MAX_AI_RESPONSE_PRIVATE_BODY_LEN,
+                ),
+                (true, true) => (plain, keryx_inference::MAX_AI_RESPONSE_PRIVATE_BODY_LEN),
+                _ => (plain, keryx_inference::MAX_AI_RESPONSE_PRIVATE_BODY_LEN_H15),
+            };
             let body = keryx_inference::seal_response(&opened.response_key, &request, &plain);
-            if body.len() > keryx_inference::MAX_AI_RESPONSE_PRIVATE_BODY_LEN {
+            if body.len() > max_body {
                 return Err("sealed answer exceeds consensus size limit".into());
             }
             let mut cid = [0u8; 34];
             cid[..2].copy_from_slice(&[0x12, 0x20]);
             cid[2..].copy_from_slice(&Sha256::digest(&body));
             let end = r.daa.checked_add(1000).ok_or("DAA overflow")?;
-            let mut payload = AiResponsePayload::new(request, end, cid, ids.len() as u32)
+            let mut payload = AiResponsePayload::new(request, end, cid, n_tokens)
                 .with_private_body(body)
                 .with_trace(trace);
             let msg = responder_signature_message(&payload.signed_bytes());
@@ -339,7 +451,7 @@ fn check(r: Request, id: &Identity) -> Result<Value, String> {
             if hex::encode(seed.as_bytes()) != r.draw_seed {
                 return Err("node draw does not match retained chain block".into());
             }
-            let (req, _) = request_payload(&r, id)?;
+            let (req, _) = request_payload(&r)?;
             let tier = lineup_at(&id.network, r.accepted_daa)
                 .tiers()
                 .iter()
@@ -347,8 +459,11 @@ fn check(r: Request, id: &Identity) -> Result<Value, String> {
                 .ok_or("unsupported audit model")?;
             let rules =
                 rules_at(&id.network, tier as u8, r.accepted_daa).ok_or("no audit rules")?;
-            let resp = AiResponsePayload::deserialize(&raw(&r.signed_response, 65536)?)
-                .ok_or("invalid retained response")?;
+            let resp = AiResponsePayload::deserialize(&raw(
+                &r.signed_response,
+                keryx_inference::MAX_AI_RESPONSE_PAYLOAD_LEN,
+            )?)
+            .ok_or("invalid retained response")?;
             let responder = resp
                 .responder
                 .as_ref()
@@ -469,7 +584,7 @@ fn check(r: Request, id: &Identity) -> Result<Value, String> {
                 .inputs
                 .iter()
                 .map(|i| json!({"txid":i.previous_outpoint.transaction_id.to_string(),"index":i.previous_outpoint.index,
-                    "signature_script":hex::encode(&i.signature_script),"sequence":i.sequence,"sig_op_count":i.sig_op_count}))
+                    "signature_script":hex::encode(&i.signature_script),"sequence":i.sequence,"sig_op_count":i.compute_commit.sig_op_count().unwrap_or_default()}))
                 .collect();
             let outputs: Vec<_> = tx
                 .outputs
