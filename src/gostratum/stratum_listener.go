@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net"
+	"net/netip"
 	"sync"
 
 	"github.com/pkg/errors"
@@ -34,6 +35,8 @@ type StratumListenerConfig struct {
 	Port           string
 	TLSConfig      *tls.Config
 	MaxConnections int
+	// MaxConnectionsPerIP caps the connections of one remote address; loopback is exempt.
+	MaxConnectionsPerIP int
 }
 
 type StratumListener struct {
@@ -42,7 +45,12 @@ type StratumListener struct {
 	stats             StratumStats
 	workerGroup       sync.WaitGroup
 	connectionSlots   chan struct{}
+	perIPLock         sync.Mutex
+	perIP             map[string]int
 }
+
+// DefaultConnectionsPerIP leaves room for a farm behind one public address.
+const DefaultConnectionsPerIP = 32
 
 func NewListener(cfg StratumListenerConfig) *StratumListener {
 	listener := &StratumListener{
@@ -59,6 +67,10 @@ func NewListener(cfg StratumListenerConfig) *StratumListener {
 		cfg.MaxConnections = 128
 	}
 	listener.connectionSlots = make(chan struct{}, cfg.MaxConnections)
+	if listener.MaxConnectionsPerIP <= 0 {
+		listener.MaxConnectionsPerIP = DefaultConnectionsPerIP
+	}
+	listener.perIP = make(map[string]int)
 
 	if listener.StateGenerator == nil {
 		listener.Logger.Warn("no state generator provided, using default")
@@ -121,9 +133,57 @@ func (s *StratumListener) newClient(ctx context.Context, connection net.Conn) {
 	go func() {
 		defer s.workerGroup.Done()
 		defer func() { <-s.connectionSlots }()
+		defer s.releaseIP(connection.RemoteAddr())
 		spawnClientListener(clientContext, connection, s)
 	}()
 
+}
+
+// remoteKey groups connections by address (IPv6: by /64); empty for loopback.
+func remoteKey(addr net.Addr) string {
+	host, _, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return addr.String()
+	}
+	parsed, err := netip.ParseAddr(host)
+	if err != nil {
+		return host
+	}
+	parsed = parsed.Unmap().WithZone("")
+	if parsed.IsLoopback() {
+		return ""
+	}
+	if parsed.Is6() {
+		prefix, _ := parsed.Prefix(64)
+		return prefix.String()
+	}
+	return parsed.String()
+}
+
+func (s *StratumListener) acquireIP(addr net.Addr) bool {
+	key := remoteKey(addr)
+	if key == "" {
+		return true
+	}
+	s.perIPLock.Lock()
+	defer s.perIPLock.Unlock()
+	if s.perIP[key] >= s.MaxConnectionsPerIP {
+		return false
+	}
+	s.perIP[key]++
+	return true
+}
+
+func (s *StratumListener) releaseIP(addr net.Addr) {
+	key := remoteKey(addr)
+	if key == "" {
+		return
+	}
+	s.perIPLock.Lock()
+	defer s.perIPLock.Unlock()
+	if s.perIP[key]--; s.perIP[key] <= 0 {
+		delete(s.perIP, key)
+	}
 }
 
 func (s *StratumListener) HandleEvent(ctx *StratumContext, event JsonRpcEvent) error {
@@ -161,9 +221,14 @@ func (s *StratumListener) tcpListener(ctx context.Context, server net.Listener) 
 			s.Logger.Error("failed to accept incoming connection", zap.Error(err))
 			continue
 		}
+		if !s.acquireIP(connection.RemoteAddr()) {
+			connection.Close()
+			continue
+		}
 		select {
 		case s.connectionSlots <- struct{}{}:
 		default:
+			s.releaseIP(connection.RemoteAddr())
 			connection.Close()
 			continue
 		}
