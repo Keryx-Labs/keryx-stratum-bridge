@@ -38,13 +38,14 @@ type Client struct {
 	mu     sync.Mutex
 	conn   *grpc.ClientConn
 	stream grpc.ClientStream
+	cancel context.CancelFunc // ends the stream
 }
 
 func NewClient(address string) *Client {
 	return &Client{address: address}
 }
 
-func (c *Client) ensureStream(ctx context.Context) error {
+func (c *Client) ensureStream() error {
 	if c.stream != nil {
 		return nil
 	}
@@ -59,18 +60,25 @@ func (c *Client) ensureStream(ctx context.Context) error {
 		}
 		c.conn = conn
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	timer := time.AfterFunc(requestTimeout, cancel)
 	stream, err := c.conn.NewStream(ctx, streamDesc, messageStreamMethod)
+	if !timer.Stop() && err == nil {
+		err = context.DeadlineExceeded
+	}
 	if err != nil {
+		cancel()
 		return errors.Wrap(err, "failed opening MessageStream to keryxd")
 	}
-	c.stream = stream
+	c.stream, c.cancel = stream, cancel
 	return nil
 }
 
 func (c *Client) teardownStream() {
 	if c.stream != nil {
 		c.stream.CloseSend() //nolint:errcheck
-		c.stream = nil
+		c.cancel()
+		c.stream, c.cancel = nil, nil
 	}
 	if c.conn != nil {
 		c.conn.Close() //nolint:errcheck
@@ -78,40 +86,53 @@ func (c *Client) teardownStream() {
 	}
 }
 
-// Each request has its own deadline-bound stream on a reusable connection.
-// This bounds dial/send/receive together and avoids accepting a late reply for
-// another request after a timeout. This stream never subscribes to notifications.
+// roundTrip sends one request at a time on a stream kept open between requests. Any failure or
+// timeout closes the stream, so a late reply is never read as the answer to another request.
+// The stream never subscribes to notifications.
 func (c *Client) roundTrip(req *keryxwire.KaspadMessage) (*keryxwire.KaspadMessage, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
-	defer cancel()
-	if err := c.ensureStream(ctx); err != nil {
-		c.teardownStream()
-		return nil, err
+	reused := c.stream != nil
+	msg, sent, err := c.exchange(req)
+	if err != nil && reused && !errors.Is(err, context.DeadlineExceeded) && (!sent || !isSubmission(req)) {
+		msg, _, err = c.exchange(req)
 	}
+	return msg, err
+}
+
+func isSubmission(req *keryxwire.KaspadMessage) bool {
+	return req.GetSubmitBlockRequest() != nil || req.GetSubmitTransactionRequest() != nil
+}
+
+// exchange reports whether the request was handed to the stream.
+func (c *Client) exchange(req *keryxwire.KaspadMessage) (msg *keryxwire.KaspadMessage, sent bool, err error) {
 	defer func() {
-		if c.stream != nil {
-			c.stream.CloseSend()
-			c.stream = nil
+		if err != nil {
+			c.teardownStream()
 		}
 	}()
-	if err := c.stream.SendMsg(req); err != nil {
-		c.teardownStream()
-		return nil, errors.Wrap(err, "failed sending node request")
+	if err = c.ensureStream(); err != nil {
+		return nil, false, err
+	}
+	timer := time.AfterFunc(requestTimeout, c.cancel)
+	defer func() {
+		if !timer.Stop() {
+			msg, err = nil, errors.Wrap(context.DeadlineExceeded, "keryxd did not answer in time")
+		}
+	}()
+	if err = c.stream.SendMsg(req); err != nil {
+		return nil, false, errors.Wrap(err, "failed sending node request")
 	}
 	for i := 0; i < 16; i++ {
-		msg := &keryxwire.KaspadMessage{}
-		if err := c.stream.RecvMsg(msg); err != nil {
-			c.teardownStream()
-			return nil, errors.Wrap(err, "failed receiving node response")
+		msg = &keryxwire.KaspadMessage{}
+		if err = c.stream.RecvMsg(msg); err != nil {
+			return nil, true, errors.Wrap(err, "failed receiving node response")
 		}
 		if msg.Payload != nil {
-			return msg, nil
+			return msg, true, nil
 		}
 	}
-	c.teardownStream()
-	return nil, fmt.Errorf("too many unrecognized node responses")
+	return nil, true, fmt.Errorf("too many unrecognized node responses")
 }
 
 func (c *Client) GetBlockTemplate(payAddress, extraData string) (*keryxwire.GetBlockTemplateResponseMessage, error) {

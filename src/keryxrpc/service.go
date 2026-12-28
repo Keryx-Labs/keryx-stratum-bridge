@@ -22,6 +22,11 @@ func (c *Client) SubmitServiceTransaction(subnetwork, payload string) (string, e
 	return r.TransactionId, nil
 }
 
+// RejectedError is a transaction refusal by the node, as opposed to a failed call.
+type RejectedError struct{ Reason string }
+
+func (e *RejectedError) Error() string { return "node transaction rejected: " + e.Reason }
+
 // SubmitTransaction submits a signed transaction and returns its ID.
 func (c *Client) SubmitTransaction(tx *keryxwire.RpcTransaction) (string, error) {
 	msg, err := c.roundTrip(&keryxwire.KaspadMessage{Payload: &keryxwire.KaspadMessage_SubmitTransactionRequest{SubmitTransactionRequest: &keryxwire.SubmitTransactionRequestMessage{Transaction: tx}}})
@@ -33,7 +38,7 @@ func (c *Client) SubmitTransaction(tx *keryxwire.RpcTransaction) (string, error)
 		return "", fmt.Errorf("unexpected submit-transaction response")
 	}
 	if r.Error != nil {
-		return "", fmt.Errorf("node transaction rejected: %s", r.Error.Message)
+		return "", &RejectedError{Reason: r.Error.Message}
 	}
 	return r.TransactionId, nil
 }
@@ -83,4 +88,21 @@ func (c *Client) GetAwaitedOpenings(key string, requests, responses []string) (*
 		return nil, fmt.Errorf("getAwaitedOpenings: %s", r.Error.Message)
 	}
 	return r, nil
+}
+
+// GetRequestPrompt returns the sealed prompt of a pending request sent in parts, or nil while
+// the node does not hold every part.
+func (c *Client) GetRequestPrompt(request string) ([]byte, error) {
+	msg, err := c.roundTrip(&keryxwire.KaspadMessage{Payload: &keryxwire.KaspadMessage_GetRequestPromptRequest{GetRequestPromptRequest: &keryxwire.GetRequestPromptRequestMessage{RequestHash: request}}})
+	if err != nil {
+		return nil, err
+	}
+	r := msg.GetGetRequestPromptResponse()
+	if r == nil {
+		return nil, fmt.Errorf("unexpected getRequestPrompt response")
+	}
+	if r.Error != nil {
+		return nil, fmt.Errorf("getRequestPrompt: %s", r.Error.Message)
+	}
+	return r.SealedPrompt, nil
 }

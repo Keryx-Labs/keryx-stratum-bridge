@@ -23,6 +23,8 @@ message KaspadMessage {
     GetServiceStrikesResponseMessage getServiceStrikesResponse = 1121;
     GetAwaitedOpeningsRequestMessage getAwaitedOpeningsRequest = 1126;
     GetAwaitedOpeningsResponseMessage getAwaitedOpeningsResponse = 1127;
+    GetRequestPromptRequestMessage getRequestPromptRequest = 1134;
+    GetRequestPromptResponseMessage getRequestPromptResponse = 1135;
     GetBlockRequestMessage getBlockRequest = 1025;
     GetBlockResponseMessage getBlockResponse = 1026;
   }
