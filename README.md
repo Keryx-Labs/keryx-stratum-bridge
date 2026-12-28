@@ -6,10 +6,10 @@ Connects your Keryx rigs to your own node over Stratum. The bridge mines to one 
 
 - One node connection for all your rigs; each rig logs in with its own token.
 - Inference: each request goes to one rig as soon as it is seen; answers and audit openings are checked with the official consensus code before they are signed and published.
-- Escrow: the escrow outputs of the bridge's blocks are tracked and claimed to the payout address once their lock expires (batches of up to 87 outputs, 0.3 KRX fee per batch).
-- Terminal dashboard with hashrate, network hashrate, workers, strikes, escrow and request timing.
+- Escrow: the escrow outputs of the bridge's blocks are tracked and claimed to the payout address once their lock expires (batches of up to 87 outputs, network fee of 0.003 to 0.1 KRX per batch).
+- Terminal dashboard with hashrate, network hashrate, workers, strikes, holder reward, escrow and request timing.
 
-Supports the H18 network (eight tiers, decision requests). Works with the official miner (v0.6.3 or later).
+Supports First Contact (nine tiers, strikes per tier, prompts sent in parts), active on mainnet since DAA 189,350,000. Needs a node v1.7.0 or later and the official miner v0.6.5 or later. Update the bridge and its verifier together.
 
 ## Build
 
@@ -60,7 +60,10 @@ echo "{\"rig01\":\"$(tr -d '\n' < secrets/rig01.token | sha256sum | cut -d' ' -f
 | `stratum_port` | where rigs connect; outside loopback, set `tls_cert_file` and `tls_key_file` |
 | `mine_when_not_synced` | `true` only on a test network whose node reports itself unsynced |
 | `disable_tui` | `true` for plain logs instead of the dashboard |
-| `escrow_backfill_daa` | optional: also look for escrow outputs in chain blocks down to this DAA (e.g. blocks mined before this version) |
+| `disable_escrow_lookup` | optional: `true` to not ask the public explorer API for the escrow outputs, see below |
+| `escrow_backfill_daa` | optional: also look for escrow outputs in chain blocks down to this DAA; slow, and not needed with the lookup |
+| `max_connections_per_ip` | optional: connections allowed from one remote address (default 32; loopback is not limited) |
+| `trace_listen`, `trace_url` | optional: keep the trace of each answer so another rig can answer its audit, see below |
 
 The bridge checks the address, the key and the certificate at startup and refuses to start if they do not match.
 
@@ -80,13 +83,28 @@ Add your tier flag as usual (`--light`, `--high`, …). Use `stratum+ssl://` whe
 
 Do not mine the same payout address in solo while the bridge runs: both would use the same escrow key and share the same strike history.
 
+### Escrow outputs mined while the bridge was off
+
+At startup the bridge asks the public explorer API which blocks hold unspent outputs of its escrow key, then reads those blocks from your node before it claims anything. If the API cannot be reached, or with `disable_escrow_lookup: true`, it walks the chain back to where it last stopped instead, which can take hours. No setting is needed in either case.
+
+### Backup rig for audits
+
+By default only the rig that produced an answer can answer its audit. With these two options, rigs also send the trace of each answer to the bridge, which hands it to another rig running the same model when the first one is away or fails:
+
+```yaml
+trace_listen: 0.0.0.0:5556
+trace_url: https://bridge.example.net:5556
+```
+
+`trace_url` is the address your rigs reach `trace_listen` at. Outside loopback it must use HTTPS, with the certificate of `tls_cert_file` issued by a public CA. Traces are stored next to the service state file (about 20 to 50 KB per token, prompt included, 64 GiB at most) and deleted with their request; they contain the text of the answers, so keep that folder private. The backup rig needs the miner v0.6.6 or later: v0.6.5 can send traces but not load them.
+
 ## Monitor
 
-- **Dashboard**: shown when the bridge runs in a terminal. `-tui=false` prints the plain worker table instead.
+- **Dashboard**: shown when the bridge runs in a terminal. `-tui=false` prints the plain worker table instead. The holder reward of the payout address is read from the public explorer API every 15 minutes, and shown as a dial, with the share of each tier in the income, when the terminal is large enough.
 - **`bridge.log`** (with `log_to_file: true`): full JSON log, including when each request was seen, sent and answered, and each audit step.
 - **Health endpoints** on `health_check_port` (loopback):
   - `GET /readyz`: 200 when the node, verifier and service are ready
-  - `GET /bridge/strikes`: strikes, pending burns and suspension of the payout identity
+  - `GET /bridge/strikes`: strikes, pending burns and suspension of the payout identity; from First Contact, `tiers` details each tier
   - `GET /bridge/service`: requests, audits and unpublished transactions
   - `GET /bridge/pubkey`: escrow public key and service identity
 - **Prometheus** on `prom_port`.
