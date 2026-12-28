@@ -1,11 +1,14 @@
 package keryxstratum
 
 import (
+	"cmp"
+	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/keryx-labs/keryx-stratum-bridge/src/keryxrpc"
 	w "github.com/keryx-labs/keryx-stratum-bridge/src/keryxrpc/keryxwire"
 )
 
@@ -19,12 +22,16 @@ const (
 	// claimPartialAfterDAA releases a partial batch once its oldest output has been mature this long.
 	claimPartialAfterDAA = 864_000
 	// claimResubmitDAA is how long a submitted claim waits before it is rebuilt and resent.
-	claimResubmitDAA = 3_000
+	// It stays under the node's memory of accepted transactions (1,200 DAA).
+	claimResubmitDAA = 600
 	// claimRetryDelay spaces claim attempts after a refusal.
 	claimRetryDelay = time.Minute
-	// claimFeeSompi mirrors the verifier's flat claim fee.
-	claimFeeSompi = 30_000_000
 )
+
+// claimFeeSompi mirrors the verifier's claim fee.
+func claimFeeSompi(inputs int) uint64 {
+	return max(300_000, 100*(100+1_120*uint64(inputs)+420))
+}
 
 // escrowOutput is a coinbase output locked to the bridge's escrow key.
 type escrowOutput struct {
@@ -118,7 +125,7 @@ func (s *serviceRelay) claimLocked() {
 	if len(mature) == 0 {
 		return
 	}
-	sort.Slice(mature, func(i, j int) bool { return mature[i].DAA < mature[j].DAA })
+	sortEscrows(mature)
 	if len(mature) < maxClaimInputs && s.daa < mature[0].DAA+csv+claimPartialAfterDAA {
 		return
 	}
@@ -142,6 +149,13 @@ func (s *serviceRelay) claimLocked() {
 	s.submitClaimLocked(live, false)
 }
 
+// sortEscrows orders outputs oldest first, always the same way, so a rebuilt claim keeps its ID.
+func sortEscrows(outputs []*escrowOutput) {
+	slices.SortFunc(outputs, func(a, b *escrowOutput) int {
+		return cmp.Or(cmp.Compare(a.DAA, b.DAA), cmp.Compare(a.Txid, b.Txid), cmp.Compare(a.Index, b.Index))
+	})
+}
+
 // claimBatchLimit shrinks after a refused batch so a single bad output is isolated.
 func (s *serviceRelay) claimBatchLimit() int {
 	if s.claimLimit <= 0 || s.claimLimit > maxClaimInputs {
@@ -158,7 +172,8 @@ func (s *serviceRelay) submitClaimLocked(batch []*escrowOutput, resend bool) {
 		total += e.Amount
 		inputs = append(inputs, map[string]any{"txid": e.Txid, "index": e.Index, "amount": e.Amount, "daa": e.DAA})
 	}
-	if total <= claimFeeSompi {
+	fee := claimFeeSompi(len(batch))
+	if total <= fee {
 		return
 	}
 	v, err := s.verifier.call(map[string]any{"op": "claim", "inputs": inputs, "csv": s.verifier.identity.EscrowCsv})
@@ -175,24 +190,37 @@ func (s *serviceRelay) submitClaimLocked(batch []*escrowOutput, resend bool) {
 		tx.Outputs = append(tx.Outputs, &w.RpcTransactionOutput{Amount: out.Amount, ScriptPublicKey: &w.RpcScriptPublicKey{Version: out.Version, ScriptPublicKey: out.Script}})
 	}
 	_, err = s.rpc.SubmitTransaction(tx)
+	s.settleClaimLocked(batch, v.Txid, total-fee, resend, err)
+}
+
+// settleClaimLocked applies the node's answer to the claim `txid` of `batch`.
+func (s *serviceRelay) settleClaimLocked(batch []*escrowOutput, txid string, amount uint64, resend bool, err error) {
+	var refusal *keryxrpc.RejectedError
+	refused := errors.As(err, &refusal)
+	has := func(text string) bool { return refused && strings.Contains(refusal.Reason, text) }
 	switch {
 	case err == nil:
 		for _, e := range batch {
-			e.Claim, e.ClaimDAA = v.Txid, s.daa
+			e.Claim, e.ClaimDAA = txid, s.daa
 		}
 		s.claimLimit = 0
-		s.info("escrow claim submitted", "txid", v.Txid, "outputs", len(batch), "amount_krx", float64(total-claimFeeSompi)/1e8, "resend", resend)
-	case strings.Contains(err.Error(), "already accepted"):
+		s.info("escrow claim submitted", "txid", txid, "outputs", len(batch), "amount_krx", float64(amount)/1e8, "resend", resend)
+	case has("already accepted"):
 		for _, e := range batch {
 			e.Done = true
 		}
-		s.info("escrow claim confirmed", "txid", v.Txid, "outputs", len(batch))
+		s.info("escrow claim confirmed", "txid", txid, "outputs", len(batch))
+	case !refused || has("in the mempool") || has("mempool because it's full"):
+		// Nothing is settled: the claim is tried again.
+		s.warnOnce("claim-wait:"+txid, "escrow claim still pending", "txid", txid, "error", err)
+	case resend && (has("orphan") || has("UTXO entry")):
+		// The outputs are gone: the claim was mined, or they were burned.
+		for _, e := range batch {
+			e.Done = true
+		}
+		s.info("escrow claim settled, its outputs are spent", "txid", txid, "outputs", len(batch))
 	case resend:
-		// The rebuilt claim no longer spends unspent outputs: it was mined, or the outputs were burned.
-		for _, e := range batch {
-			e.Done = true
-		}
-		s.warnOnce("claim-closed:"+v.Txid, "escrow claim closed without confirmation", "txid", v.Txid, "error", err)
+		s.warnOnce("claim-refused:"+txid, "escrow claim refused, it will be sent again", "txid", txid, "error", err)
 	case len(batch) == 1:
 		batch[0].Dead = err.Error()
 		s.api.logger.Warnw("escrow output cannot be claimed", "outpoint", batch[0].key(), "error", err)
@@ -213,7 +241,7 @@ func (s *serviceRelay) resendClaimsLocked() {
 		}
 	}
 	for _, batch := range groups {
-		sort.Slice(batch, func(i, j int) bool { return batch[i].DAA < batch[j].DAA })
+		sortEscrows(batch)
 		s.submitClaimLocked(batch, true)
 	}
 }
@@ -236,17 +264,48 @@ type escrowBackfill struct {
 	Next    string `json:"next"`
 	StopDAA uint64 `json:"stop_daa"`
 	Done    bool   `json:"done,omitempty"`
+	// Gap marks a walk started for skipped blocks; Config is the configured depth it also covers.
+	Gap    bool   `json:"gap,omitempty"`
+	Config uint64 `json:"config,omitempty"`
+}
+
+func (b *escrowBackfill) configured() uint64 {
+	if b.Gap {
+		return b.Config
+	}
+	return b.StopDAA
+}
+
+// startGapWalkLocked walks the skipped blocks when the lookup is off or failed.
+func (s *serviceRelay) startGapWalkLocked() {
+	if s.state.EscrowGap == 0 || (s.lookup != nil && !s.lookup.failed) {
+		return
+	}
+	next := &escrowBackfill{Next: s.state.Cursor, StopDAA: s.state.EscrowGap, Gap: true, Config: s.backfillDAA}
+	b := s.state.Backfill
+	if b != nil && !b.Done {
+		next.StopDAA = min(next.StopDAA, b.StopDAA)
+	}
+	if s.backfillDAA != 0 && (b == nil || b.configured() != s.backfillDAA) {
+		next.StopDAA = min(next.StopDAA, s.backfillDAA)
+	}
+	s.state.Backfill, s.state.EscrowGap = next, 0
+	s.info("escrow backfill started", "stop_daa", next.StopDAA)
 }
 
 // backfillSteps bounds the chain blocks read per poll.
 const backfillSteps = 200
 
 func (s *serviceRelay) backfillEscrowsLocked() {
-	if s.verifier == nil || s.verifier.identity.EscrowScript == "" || s.backfillDAA == 0 || s.state.Cursor == "" {
+	if s.verifier == nil || s.verifier.identity.EscrowScript == "" || s.state.Cursor == "" {
 		return
 	}
+	s.startGapWalkLocked()
 	b := s.state.Backfill
-	if b == nil || (b.Done && b.StopDAA != s.backfillDAA) {
+	if s.backfillDAA == 0 && (b == nil || !b.Gap) {
+		return
+	}
+	if b == nil || (b.Done && s.backfillDAA != 0 && b.configured() != s.backfillDAA) {
 		b = &escrowBackfill{Next: s.state.Cursor, StopDAA: s.backfillDAA}
 		s.state.Backfill = b
 		s.info("escrow backfill started", "stop_daa", b.StopDAA)

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -22,6 +23,10 @@ func loopbackAddress(address string) bool {
 	if err != nil {
 		return false
 	}
+	return loopbackHost(host)
+}
+
+func loopbackHost(host string) bool {
 	if host == "localhost" {
 		return true
 	}
@@ -59,6 +64,29 @@ func (cfg BridgeConfig) validate() error {
 	}
 	if cfg.MaxConnections < 0 || cfg.MaxConnections > 1024 {
 		return fmt.Errorf("max_connections must be within 0..1024")
+	}
+	if cfg.MaxConnectionsPerIP < 0 || cfg.MaxConnectionsPerIP > 1024 {
+		return fmt.Errorf("max_connections_per_ip must be within 0..1024")
+	}
+	return cfg.validateTraces()
+}
+
+func (cfg BridgeConfig) validateTraces() error {
+	if (cfg.TraceListen == "") != (cfg.TraceURL == "") {
+		return fmt.Errorf("trace_listen and trace_url must be set together")
+	}
+	if cfg.TraceListen == "" {
+		return nil
+	}
+	if !loopbackAddress(cfg.TraceListen) && (cfg.TLSCertFile == "" || !strings.HasPrefix(cfg.TraceURL, "https://")) {
+		return fmt.Errorf("a non-loopback trace_listen requires TLS and an https trace_url")
+	}
+	u, err := url.Parse(cfg.TraceURL)
+	if err != nil || u.Host == "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil || len(cfg.TraceURL) > 1024 {
+		return fmt.Errorf("invalid trace_url")
+	}
+	if u.Scheme != "https" && (u.Scheme != "http" || !loopbackHost(u.Hostname())) {
+		return fmt.Errorf("trace_url must use https outside loopback")
 	}
 	return nil
 }

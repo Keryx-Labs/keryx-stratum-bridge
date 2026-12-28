@@ -5,10 +5,13 @@ import (
 	"crypto/tls"
 	"fmt"
 	"github.com/mattn/go-isatty"
+	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -23,24 +26,30 @@ const version = "v1.0.0"
 const minBlockWaitTime = 500 * time.Millisecond
 
 type BridgeConfig struct {
-	Network          string        `yaml:"network"`
-	PayoutAddress    string        `yaml:"payout_address"`
-	WorkerAuthFile   string        `yaml:"worker_auth_file"`
-	VerifierBinary   string        `yaml:"verifier_binary"`
-	VerifierSHA256   string        `yaml:"verifier_sha256"`
-	ServiceStateFile string        `yaml:"service_state_file"`
-	TLSCertFile      string        `yaml:"tls_cert_file"`
-	TLSKeyFile       string        `yaml:"tls_key_file"`
-	MaxConnections   int           `yaml:"max_connections"`
-	StratumPort      string        `yaml:"stratum_port"`
-	RPCServer        string        `yaml:"keryxd_address"`
-	PromPort         string        `yaml:"prom_port"`
-	PrintStats       bool          `yaml:"print_stats"`
-	UseLogFile       bool          `yaml:"log_to_file"`
-	HealthCheckPort  string        `yaml:"health_check_port"`
-	BlockWaitTime    time.Duration `yaml:"block_wait_time"`
-	MinShareDiff     uint          `yaml:"min_share_diff"`
-	ExtranonceSize   uint          `yaml:"extranonce_size"`
+	Network          string `yaml:"network"`
+	PayoutAddress    string `yaml:"payout_address"`
+	WorkerAuthFile   string `yaml:"worker_auth_file"`
+	VerifierBinary   string `yaml:"verifier_binary"`
+	VerifierSHA256   string `yaml:"verifier_sha256"`
+	ServiceStateFile string `yaml:"service_state_file"`
+	TLSCertFile      string `yaml:"tls_cert_file"`
+	TLSKeyFile       string `yaml:"tls_key_file"`
+	MaxConnections   int    `yaml:"max_connections"`
+	// MaxConnectionsPerIP caps the connections of one remote address (0: default).
+	MaxConnectionsPerIP int `yaml:"max_connections_per_ip"`
+	// TraceListen and TraceURL make the bridge keep each answer's trace record, so another rig can
+	// open its audit: the address it listens on, and the base URL the rigs reach it at.
+	TraceListen     string        `yaml:"trace_listen"`
+	TraceURL        string        `yaml:"trace_url"`
+	StratumPort     string        `yaml:"stratum_port"`
+	RPCServer       string        `yaml:"keryxd_address"`
+	PromPort        string        `yaml:"prom_port"`
+	PrintStats      bool          `yaml:"print_stats"`
+	UseLogFile      bool          `yaml:"log_to_file"`
+	HealthCheckPort string        `yaml:"health_check_port"`
+	BlockWaitTime   time.Duration `yaml:"block_wait_time"`
+	MinShareDiff    uint          `yaml:"min_share_diff"`
+	ExtranonceSize  uint          `yaml:"extranonce_size"`
 	// Deprecated: private H15/H16 responses are published inline.
 	IPFSAPIUrl string `yaml:"ipfs_api_url"`
 	// Deprecated: this entrypoint never auto-starts an IPFS daemon.
@@ -62,6 +71,8 @@ type BridgeConfig struct {
 	BlockTaskActivationDAA uint64 `yaml:"block_task_activation_daa"`
 	// EscrowBackfillDAA makes the bridge look for its escrow outputs in chain blocks down to this DAA.
 	EscrowBackfillDAA uint64 `yaml:"escrow_backfill_daa"`
+	// DisableEscrowLookup keeps the bridge from asking the public API which blocks hold its escrow outputs.
+	DisableEscrowLookup bool `yaml:"disable_escrow_lookup"`
 	// DisableTUI prints plain logs instead of the terminal dashboard.
 	DisableTUI bool `yaml:"disable_tui"`
 	// MineWhenNotSynced serves work from a node that reports itself unsynced (test networks).
@@ -159,10 +170,7 @@ func ListenAndServe(cfg BridgeConfig) error {
 	// is started by this bridge. Existing escrow ownership remains with its key.
 	shareHandler := newShareHandler(ksApi.keryxd, ksApi.wire, cfg.IPFSAPIUrl, nil)
 	shareHandler.verifier = verifier
-	shareHandler.models = make(map[string]bool)
-	for _, model := range verifier.identity.Models {
-		shareHandler.models[model.Model] = true
-	}
+	shareHandler.registerModels(verifier.identity)
 	minDiff := cfg.MinShareDiff
 	if minDiff < 1 {
 		minDiff = 1
@@ -180,12 +188,23 @@ func ListenAndServe(cfg BridgeConfig) error {
 	}
 	service.clients = clientHandler
 	service.backfillDAA = cfg.EscrowBackfillDAA
+	if !cfg.DisableEscrowLookup {
+		service.lookup = newEscrowLookup(cfg.Network, verifier.identity.Pubkey)
+	}
+	if cfg.TraceListen != "" {
+		if service.traces, err = newTraceStore(cfg.ServiceStateFile+".traces", cfg.TraceURL); err != nil {
+			return fmt.Errorf("cannot open the trace store: %w", err)
+		}
+	}
 	shareHandler.service = service
 	monitor := newStrikeMonitor(cfg.RPCServer, verifier.identity.Pubkey, verifier.identity.Identity, func() (bool, error) {
 		info, err := ksApi.keryxd.GetInfo()
 		return err == nil && (info.IsSynced || cfg.MineWhenNotSynced), err
 	})
+	monitor.keys = strikeKeys{keys: verifier.identity.StrikeKeys, from: verifier.identity.FirstContactDAA}
+	monitor.logger = logger
 	shareHandler.strikes = monitor
+	holder := newHolderMonitor(cfg.Network, cfg.PayoutAddress, logger)
 	handlers := gostratum.DefaultHandlers()
 	handlers[string(gostratum.StratumMethodAuthorize)] = secureAuthorize(cfg, auth)
 	handlers[string(gostratum.StratumMethodSubmit)] = shareHandler.HandleSubmit
@@ -204,6 +223,23 @@ func ListenAndServe(cfg BridgeConfig) error {
 	defer cancel()
 	monitor.Start(ctx)
 	service.Start(ctx)
+	holder.Start(ctx)
+	if service.traces != nil {
+		listener, err := net.Listen("tcp", cfg.TraceListen)
+		if err != nil {
+			return fmt.Errorf("trace listener: %w", err)
+		}
+		if tlsConfig != nil && strings.HasPrefix(cfg.TraceURL, "https://") {
+			listener = tls.NewListener(listener, tlsConfig)
+		}
+		server := &http.Server{Handler: http.HandlerFunc(service.traceHandler), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10, ErrorLog: log.New(io.Discard, "", 0)}
+		defer server.Close()
+		go func() {
+			if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
+				logger.Errorw("trace listener failed", "error", err)
+			}
+		}()
+	}
 	if cfg.PromPort != "" {
 		StartPromServer(logger, cfg.PromPort)
 	}
@@ -235,7 +271,7 @@ func ListenAndServe(cfg BridgeConfig) error {
 	}
 	if ring != nil {
 		dash := newDashboard(cfg, ring)
-		dash.sh, dash.service, dash.strikes = shareHandler, service, monitor
+		dash.sh, dash.service, dash.strikes, dash.holder = shareHandler, service, monitor, holder
 		var syncMu sync.Mutex
 		synced, checked := true, time.Time{}
 		dash.synced = func() bool {
@@ -267,5 +303,5 @@ func ListenAndServe(cfg BridgeConfig) error {
 	} else if cfg.PrintStats {
 		go shareHandler.startStatsThread()
 	}
-	return gostratum.NewListener(gostratum.StratumListenerConfig{Port: cfg.StratumPort, HandlerMap: handlers, StateGenerator: MiningStateGenerator, ClientListener: clientHandler, Logger: logger.Desugar(), TLSConfig: tlsConfig, MaxConnections: cfg.MaxConnections}).Listen(ctx)
+	return gostratum.NewListener(gostratum.StratumListenerConfig{Port: cfg.StratumPort, HandlerMap: handlers, StateGenerator: MiningStateGenerator, ClientListener: clientHandler, Logger: logger.Desugar(), TLSConfig: tlsConfig, MaxConnections: cfg.MaxConnections, MaxConnectionsPerIP: cfg.MaxConnectionsPerIP}).Listen(ctx)
 }

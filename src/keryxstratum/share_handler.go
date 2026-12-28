@@ -52,6 +52,8 @@ type shareHandler struct {
 	service              *serviceRelay
 	strikes              *strikeMonitor
 	models               map[string]bool
+	firstContactTiers    map[string]uint32 // tier of each model of the First Contact lineup
+	firstContactOnly     map[string]bool   // models no earlier lineup has
 	minHoldingSompi      uint64
 	tipLock              sync.Mutex
 	keryxd               *rpcclient.RPCClient
@@ -196,7 +198,50 @@ func (sh *shareHandler) canMine() bool {
 		return false
 	}
 	standing := sh.strikes.snapshot()
-	return standing.Available && standing.SuspendedUntilDAA <= standing.VirtualDAA
+	return standing.Available && !standing.suspended()
+}
+
+// registerModels admits the models of every lineup the verifier knows.
+func (sh *shareHandler) registerModels(identity verifierResult) {
+	sh.models = make(map[string]bool)
+	sh.firstContactTiers = make(map[string]uint32)
+	sh.firstContactOnly = make(map[string]bool)
+	for _, model := range identity.Models {
+		if model.Lineup == "h19" {
+			sh.firstContactTiers[model.Model] = model.Tier
+			sh.firstContactOnly[model.Model] = !sh.models[model.Model]
+		}
+		sh.models[model.Model] = true
+	}
+}
+
+// canMineAny reports whether a worker declaring `models` may mine at least one tier.
+func (sh *shareHandler) canMineAny(models []string) bool {
+	if !sh.canMine() {
+		return false
+	}
+	standing := sh.strikes.snapshot()
+	if len(standing.suspendedTiers()) == 0 {
+		return true
+	}
+	return slices.ContainsFunc(models, func(model string) bool {
+		tier, ok := sh.firstContactTiers[model]
+		return ok && !standing.tierSuspended(tier)
+	})
+}
+
+// mayRedeclare reports whether a session may change its declared models: freely from First
+// Contact, and before it only by models of that lineup.
+func (sh *shareHandler) mayRedeclare(old, declared []string) bool {
+	if sh.strikes != nil && sh.verifier != nil && sh.verifier.identity.firstContact(sh.strikes.snapshot().VirtualDAA) {
+		return true
+	}
+	upcoming := func(from, to []string) bool {
+		return !slices.ContainsFunc(from, func(model string) bool {
+			return !slices.Contains(to, model) && !sh.firstContactOnly[model]
+		})
+	}
+	return upcoming(old, declared) && upcoming(declared, old)
 }
 
 func (sh *shareHandler) HandleSubmit(ctx *gostratum.StratumContext, event gostratum.JsonRpcEvent) error {
@@ -268,6 +313,9 @@ func (sh *shareHandler) HandleSubmit(ctx *gostratum.StratumContext, event gostra
 		}
 		sh.overall.InvalidShares.Add(1)
 		return ctx.ReplyBadShare(event.Id)
+	}
+	if sh.strikes.snapshot().tierSuspended(proven.Tier) {
+		return relayError(ctx, event, 46, "production is suspended on this tier")
 	}
 	powLE, err := hex.DecodeString(proven.PowLE)
 	if err != nil || len(powLE) != 32 {
@@ -484,7 +532,7 @@ func GetAverageHashrateGHs(stats *WorkStats) float64 {
 
 // HandleDeclareCapabilities binds the authenticated session to registered model IDs.
 // A declaration admits jobs; consensus proof verification establishes valid work.
-// Identical periodic declarations are allowed, but the model set cannot change.
+// Identical periodic declarations are allowed; see mayRedeclare for a changed model set.
 func (sh *shareHandler) HandleDeclareCapabilities(ctx *gostratum.StratumContext, event gostratum.JsonRpcEvent) error {
 	if !ctx.IsAuthorized() || len(event.Params) == 0 || len(event.Params) > 16 {
 		return relayError(ctx, event, 24, "authorized model declaration required")
@@ -505,9 +553,12 @@ func (sh *shareHandler) HandleDeclareCapabilities(ctx *gostratum.StratumContext,
 	state := GetMiningState(ctx)
 	state.challengeLock.Lock()
 	if state.capabilitiesReady {
-		same := slices.Equal(state.declaredModels, models)
+		allowed := slices.Equal(state.declaredModels, models) || sh.mayRedeclare(state.declaredModels, models)
+		if allowed {
+			state.declaredModels = models
+		}
 		state.challengeLock.Unlock()
-		if same {
+		if allowed {
 			return ctx.Reply(gostratum.NewResponse(event, true, nil))
 		}
 		return relayError(ctx, event, 24, "model declaration is immutable for this authenticated session")

@@ -24,7 +24,7 @@ func TestEscrowStandingUsesDelegatedIdentity(t *testing.T) {
 		Suspended:       []*w.ServiceSuspensionMessage{{Miner: "identity", UntilDaaScore: 200}},
 		PendingBurns:    []*w.ServicePendingBurnMessage{{Miner: "identity", BurnedClaims: 3, BurnedSompi: 9007199254740999}},
 	}
-	v := projectStanding(r, "escrow", "identity", time.Now().UTC())
+	v := projectStanding(r, "escrow", "identity", strikeKeys{}, time.Now().UTC())
 	if v.ConsecutiveMisses != 2 || v.LifetimeStrikes != 7 || v.SuspendedUntilDAA != 200 || v.BurnedSompi != "9007199254740999" || v.BurnedClaims != 3 {
 		t.Fatalf("wrong delegated standing: %+v", v)
 	}

@@ -57,6 +57,41 @@ func requestOpen(window uint64, present bool, daa uint64) bool {
 	return present && (window == 0 || window > daa)
 }
 
+// servableLocked applies requestServable to a retained request. From First Contact only the
+// miners drawn for a request may answer it, so it must be listed as awaited.
+func (s *serviceRelay) servableLocked(t *relayTask, ledger awaitLedger, daa uint64) bool {
+	window, present := ledger.active[t.ID]
+	if ledger.undrawn[t.ID] || s.firstContact(t.DAA) {
+		return requestOpen(window, present, daa)
+	}
+	return requestServable(window, present, ledger.closed[t.ID], daa)
+}
+
+func (s *serviceRelay) firstContact(daa uint64) bool {
+	return s.verifier != nil && s.verifier.identity.firstContact(daa)
+}
+
+// awaitLedger is the node's status of each request it knows.
+type awaitLedger struct {
+	active  map[string]uint64
+	closed  map[string]bool
+	undrawn map[string]bool
+}
+
+func newAwaitLedger(r *w.GetAwaitedOpeningsResponseMessage) awaitLedger {
+	l := awaitLedger{active: make(map[string]uint64), closed: make(map[string]bool), undrawn: make(map[string]bool)}
+	for _, a := range r.AwaitedRequests {
+		l.active[a.RequestHash] = a.WindowEndDaa
+	}
+	for _, h := range r.ClosedRequests {
+		l.closed[h] = true
+	}
+	for _, h := range r.UndrawnRequests {
+		l.undrawn[h] = true
+	}
+	return l
+}
+
 type relayTask struct {
 	ID              string                   `json:"id"`
 	Payload         string                   `json:"payload"` // encrypted on-chain request, never the plaintext prompt
@@ -66,6 +101,7 @@ type relayTask struct {
 	ResponseID      string                   `json:"response_id,omitempty"`
 	AnswerDigest    string                   `json:"answer_digest,omitempty"`
 	Model           string                   `json:"model,omitempty"`
+	Split           bool                     `json:"split,omitempty"` // the prompt was sent in parts
 	ResponsePayload string                   `json:"response_payload,omitempty"`
 	PhaseRoots      map[string]string        `json:"phase_roots,omitempty"`
 	DrawBlock       string                   `json:"draw_block,omitempty"`
@@ -92,18 +128,21 @@ type relayState struct {
 	Chain    []chainPoint             `json:"chain"`
 	Escrows  map[string]*escrowOutput `json:"escrows,omitempty"`
 	Backfill *escrowBackfill          `json:"backfill,omitempty"`
+	// EscrowGap is the DAA from which chain blocks were skipped and their escrow outputs not looked up yet.
+	EscrowGap uint64 `json:"escrow_gap,omitempty"`
 }
 
 type serviceRelay struct {
-	mu          sync.Mutex
-	api         *KeryxApi
-	rpc         *keryxrpc.Client // independent stream: service polling does not queue behind shares
-	verifier    *protocolVerifier
-	clients     *clientListener
-	path        string
-	state       relayState
-	active      map[string]uint64
-	closed      map[string]bool
+	mu       sync.Mutex
+	api      *KeryxApi
+	rpc      *keryxrpc.Client // independent stream: service polling does not queue behind shares
+	verifier *protocolVerifier
+	clients  *clientListener
+	path     string
+	state    relayState
+	awaitLedger
+	// prompts holds the sealed prompts (hex) of unanswered requests sent in parts.
+	prompts     map[string]string
 	lastSent    map[string]time.Time
 	lastSubmit  map[string]time.Time
 	seenAt      map[string]time.Time
@@ -111,9 +150,17 @@ type serviceRelay struct {
 	answeredAt  map[string]time.Time
 	lastClaim   time.Time
 	backfillDAA uint64
+	lookup      *escrowLookup
 	claimLimit  int
 	// drawSeen counts the consecutive polls that listed the same draw of a response.
 	drawSeen map[string]drawSighting
+	// traces is nil unless trace records are kept.
+	traces *traceStore
+	// helpers are the `task#worker` pairs asked to open an audit in place of its owner.
+	helpers map[string]bool
+	// openingRefused is when a worker last failed an opening, by `draw#worker`.
+	openingRefused   map[string]time.Time
+	verifierRestarts int
 	// lastRequest is the most recently observed request, shown by the dashboard.
 	lastRequest string
 	lastGood    time.Time
@@ -126,7 +173,7 @@ func newServiceRelay(api *KeryxApi, verifier *protocolVerifier, path string) (*s
 		return nil, fmt.Errorf("service_state_file is required")
 	}
 	s := &serviceRelay{api: api, rpc: keryxrpc.NewClient(api.address), verifier: verifier, path: path,
-		active: make(map[string]uint64), lastSent: make(map[string]time.Time), lastSubmit: make(map[string]time.Time),
+		lastSent: make(map[string]time.Time), lastSubmit: make(map[string]time.Time),
 		seenAt: make(map[string]time.Time), sentAt: make(map[string]time.Time), answeredAt: make(map[string]time.Time)}
 	s.state = relayState{Version: 1, Escrow: verifier.identity.Pubkey, Identity: verifier.identity.Identity,
 		Tasks: make(map[string]*relayTask), Pending: make(map[string]*relayTX)}
@@ -207,6 +254,9 @@ func (s *serviceRelay) ready() bool {
 }
 
 func (s *serviceRelay) Start(ctx context.Context) {
+	if s.lookup != nil {
+		go s.lookupEscrows(ctx, lookupRetryDelay)
+	}
 	go func() {
 		defer s.rpc.Close()
 		ticker := time.NewTicker(2 * time.Second)
@@ -239,16 +289,17 @@ func (s *serviceRelay) observeLocked(block *w.RpcBlock) error {
 	if block == nil || block.Header == nil {
 		return fmt.Errorf("missing service block header")
 	}
-	for _, tx := range block.Transactions {
+	for i, tx := range block.Transactions {
 		if tx == nil || tx.SubnetworkId != subnetworkAiRequest {
 			continue
 		}
-		app := keryxrpc.BlockToAppMessage(&w.RpcBlock{Header: block.Header, Transactions: []*w.RpcTransaction{tx}})
-		domain, err := appmessage.RPCTransactionToDomainTransaction(app.Transactions[0])
+		id, err := requestID(block, i)
 		if err != nil {
-			return fmt.Errorf("invalid node AiRequest transaction")
+			return err
 		}
-		id := consensushashing.TransactionID(domain).String()
+		if id == "" {
+			continue
+		}
 		if _, exists := s.state.Tasks[id]; exists {
 			continue
 		}
@@ -267,6 +318,61 @@ func (s *serviceRelay) observeLocked(block *w.RpcBlock) error {
 		s.info("inference request observed", "request", id, "daa", block.Header.DaaScore)
 	}
 	return nil
+}
+
+// requestID returns the ID of transaction `i` of `block`, or "" when only the node can compute it
+// and the block does not carry it: the request is then read from the chain block that includes it.
+func requestID(block *w.RpcBlock, i int) (string, error) {
+	tx := block.Transactions[i]
+	if tx.Version != 0 {
+		if block.VerboseData != nil && len(block.VerboseData.TransactionIds) == len(block.Transactions) {
+			return block.VerboseData.TransactionIds[i], nil
+		}
+		return "", nil
+	}
+	app := keryxrpc.BlockToAppMessage(&w.RpcBlock{Header: block.Header, Transactions: []*w.RpcTransaction{tx}})
+	domain, err := appmessage.RPCTransactionToDomainTransaction(app.Transactions[0])
+	if err != nil {
+		return "", fmt.Errorf("invalid node AiRequest transaction")
+	}
+	return consensushashing.TransactionID(domain).String(), nil
+}
+
+// dropUnsentLocked forgets the First Contact requests this identity never served and can no
+// longer be drawn for.
+func (s *serviceRelay) dropUnsentLocked() {
+	for id, t := range s.state.Tasks {
+		if t.ResponseID != "" || len(t.Sent) != 0 || !s.firstContact(t.DAA) {
+			continue
+		}
+		_, awaited := s.active[id]
+		lapsed := !awaited && !s.undrawn[id] && s.daa > t.DAA+pendingRequestHorizonDAA
+		if s.closed[id] || lapsed {
+			delete(s.state.Tasks, id)
+		}
+	}
+	for id := range s.prompts {
+		if t := s.state.Tasks[id]; t == nil || t.ResponseID != "" {
+			delete(s.prompts, id)
+		}
+	}
+}
+
+// sealedPromptLocked returns the sealed prompt (hex) of a request sent in parts, or "" while the
+// node does not hold every part.
+func (s *serviceRelay) sealedPromptLocked(id string) (string, error) {
+	if p := s.prompts[id]; p != "" {
+		return p, nil
+	}
+	sealed, err := s.rpc.GetRequestPrompt(id)
+	if err != nil || len(sealed) == 0 {
+		return "", err
+	}
+	if s.prompts == nil {
+		s.prompts = make(map[string]string)
+	}
+	s.prompts[id] = hex.EncodeToString(sealed)
+	return s.prompts[id], nil
 }
 
 func (s *serviceRelay) scanChainLocked(header *w.RpcBlockHeader) error {
@@ -291,6 +397,9 @@ func (s *serviceRelay) scanChainLocked(header *w.RpcBlockHeader) error {
 	if head == s.state.Cursor {
 		return nil
 	}
+	if selected.Header != nil {
+		s.forgetLapsedCursorLocked(selected.Header.DaaScore)
+	}
 	current := selected
 	var added []chainPoint
 	reached := false
@@ -311,9 +420,9 @@ func (s *serviceRelay) scanChainLocked(header *w.RpcBlockHeader) error {
 			return err
 		}
 		s.recordEscrowLocked(current)
-		// Requests may be in a merged block, rather than in the selected-chain block.
-		for _, merged := range current.VerboseData.MergeSetBluesHashes {
-			if merged == hash {
+		// Requests may be in a merged block, blue or red, rather than in the selected-chain block.
+		for _, merged := range mergedHashes(current.VerboseData) {
+			if merged == hash || merged == current.VerboseData.SelectedParentHash {
 				continue
 			}
 			b, err := s.rpc.GetBlock(merged, true)
@@ -363,6 +472,23 @@ func (s *serviceRelay) scanChainLocked(header *w.RpcBlockHeader) error {
 	return nil
 }
 
+// forgetLapsedCursorLocked restarts the scan from the tip once every obligation the checkpoint
+// covered is over.
+func (s *serviceRelay) forgetLapsedCursorLocked(daa uint64) {
+	n := len(s.state.Chain)
+	if s.state.Cursor == "" || n == 0 || s.state.Chain[n-1].DAA+serviceRetentionDAA >= daa {
+		return
+	}
+	s.info("chain scan restarted from the tip", "last_daa", s.state.Chain[n-1].DAA, "daa", daa)
+	s.skippedChainLocked(s.state.Chain[n-1].DAA)
+	s.state.Cursor, s.state.Chain = "", nil
+}
+
+// mergedHashes lists the merge set of a block, blue then red.
+func mergedHashes(v *w.RpcBlockVerboseData) []string {
+	return append(slices.Clone(v.MergeSetBluesHashes), v.MergeSetRedsHashes...)
+}
+
 func moreBlueWork(a, b *w.RpcBlock) bool {
 	if a.Header == nil || a.VerboseData == nil {
 		return false
@@ -381,8 +507,12 @@ func moreBlueWork(a, b *w.RpcBlock) bool {
 }
 
 func (s *serviceRelay) poll() error {
-	if !s.verifier.healthy() {
-		return fmt.Errorf("protocol verifier unavailable")
+	if err := s.verifier.ensure(); err != nil {
+		return err
+	}
+	if n := s.verifier.restartCount(); n != s.verifierRestarts {
+		s.verifierRestarts = n
+		s.api.logger.Warnw("protocol verifier was restarted", "restarts", n)
 	}
 	template, err := s.rpc.GetBlockTemplate(s.api.payoutAddress, s.api.coinbaseExtra(nil))
 	if err != nil {
@@ -404,6 +534,17 @@ func (s *serviceRelay) poll() error {
 			}
 		}
 	}
+	s.traces.prune(func(id string) bool { return s.state.Tasks[id] != nil })
+	for k := range s.helpers {
+		if id, _, _ := strings.Cut(k, "#"); s.state.Tasks[id] == nil {
+			delete(s.helpers, k)
+		}
+	}
+	for k, at := range s.openingRefused {
+		if time.Since(at) > openingRefusedFor {
+			delete(s.openingRefused, k)
+		}
+	}
 	if err = s.observeLocked(template.Block); err != nil {
 		return err
 	}
@@ -423,14 +564,8 @@ func (s *serviceRelay) poll() error {
 		return fmt.Errorf("node has not checked inference obligations")
 	}
 	s.daa = ledger.VirtualDaaScore
-	s.active = make(map[string]uint64)
-	for _, r := range ledger.AwaitedRequests {
-		s.active[r.RequestHash] = r.WindowEndDaa
-	}
-	s.closed = make(map[string]bool)
-	for _, h := range ledger.ClosedRequests {
-		s.closed[h] = true
-	}
+	s.awaitLedger = newAwaitLedger(ledger)
+	s.dropUnsentLocked()
 	for _, t := range s.state.Tasks {
 		t.Draw = nil
 	}
@@ -486,6 +621,7 @@ func (s *serviceRelay) poll() error {
 	if err = s.submitLocked(); err != nil {
 		return err
 	}
+	s.readLookupLocked()
 	s.backfillEscrowsLocked()
 	s.claimLocked()
 	s.pruneEscrowsLocked()
@@ -554,7 +690,7 @@ func (s *serviceRelay) servingLocked(worker string) bool {
 		if t.Owner != worker || t.ResponseID != "" {
 			continue
 		}
-		if w, ok := s.active[h]; requestServable(w, ok, s.closed[h], s.daa) && !s.lastSent[h].IsZero() {
+		if s.servableLocked(t, s.awaitLedger, s.daa) && !s.lastSent[h].IsZero() {
 			return true
 		}
 	}
@@ -569,6 +705,29 @@ func (s *serviceRelay) openingsBuiltLocked(key string) bool {
 		}
 	}
 	return false
+}
+
+// openingRefusedFor is how long a worker that failed an opening is passed over for another one.
+const openingRefusedFor = 30 * time.Minute
+
+// openingWorkerLocked picks the worker asked for the audit of `t`: its owner, or another worker of
+// the model holding the kept record when the owner is away or failed.
+func (s *serviceRelay) openingWorkerLocked(t *relayTask) *gostratum.StratumContext {
+	key := openingKey(t.Draw)
+	owner := s.workerLocked(t.Owner, t.Model, nil)
+	if owner != nil && s.openingRefused[key+"#"+owner.WorkerName].IsZero() {
+		return owner
+	}
+	if !s.traces.has(t.ID) {
+		return owner
+	}
+	helpers := slices.DeleteFunc(s.workersForLocked(t.Model), func(c *gostratum.StratumContext) bool {
+		return c.WorkerName == t.Owner || !s.openingRefused[key+"#"+c.WorkerName].IsZero() || s.servingLocked(c.WorkerName)
+	})
+	if helper := s.leastLoadedLocked(helpers); helper != nil {
+		return helper
+	}
+	return owner
 }
 
 // leastLoadedLocked picks the worker with the fewest unanswered requests and open audits.
@@ -597,12 +756,26 @@ func (s *serviceRelay) dispatchLocked() error {
 	sort.Strings(keys)
 	for _, h := range keys {
 		t := s.state.Tasks[h]
-		if w, ok := s.active[h]; !requestServable(w, ok, s.closed[h], s.daa) || t.ResponseID != "" {
+		if !s.servableLocked(t, s.awaitLedger, s.daa) || t.ResponseID != "" {
 			continue
 		}
 		v, err := s.verifier.call(map[string]any{"op": "request", "payload": t.Payload, "request_daa": t.DAA})
 		if err != nil {
 			return err
+		}
+		if v.Split {
+			t.Split = true
+			sealed, err := s.sealedPromptLocked(h)
+			if err != nil {
+				s.warnOnce("prompt:"+h, "sealed prompt unavailable", "request", h, "error", err)
+			}
+			if sealed == "" {
+				continue
+			}
+			if v, err = s.verifier.call(map[string]any{"op": "request", "payload": t.Payload, "sealed": sealed, "request_daa": t.DAA}); err != nil {
+				s.warnOnce("prompt:"+h, "sealed prompt cannot be opened", "request", h, "error", err)
+				continue
+			}
 		}
 		t.Model = v.Model
 		var cl *gostratum.StratumContext
@@ -632,7 +805,11 @@ func (s *serviceRelay) dispatchLocked() error {
 				return err
 			}
 		}
-		ext := map[string]any{"trace": map[string]any{"tier": v.Tier, "chain": true, "attention": true, "prompt_len": v.PromptLen}}
+		trace := map[string]any{"tier": v.Tier, "chain": true, "attention": true, "prompt_len": v.PromptLen}
+		if s.traces != nil {
+			trace["upload"] = s.traces.uploadURL(cl.WorkerName, t.ID)
+		}
+		ext := map[string]any{"trace": trace}
 		if err = cl.Send(gostratum.NewEvent("", "mining.ai_request", []any{t.ID, t.ID, t.ID, v.Model, v.Prompt, v.MaxTokens, v.Reward, ext})); err != nil {
 			continue
 		}
@@ -651,14 +828,14 @@ func (s *serviceRelay) dispatchLocked() error {
 		if t.Draw == nil {
 			continue
 		}
-		cl := s.workerLocked(t.Owner, t.Model, nil)
+		cl := s.openingWorkerLocked(t)
 		if cl != nil && s.servingLocked(cl.WorkerName) {
 			continue
 		}
 		if cl == nil {
 			if last, ok := s.lastSent[t.ID+"#owner-missing"]; !ok || time.Since(last) > openingRetry {
 				s.lastSent[t.ID+"#owner-missing"] = time.Now()
-				s.api.logger.Warnw("audit waits for its worker to reconnect", "request", t.ID, "response", t.ResponseID, "worker", t.Owner, "deadline_daa", t.Draw.DeadlineDaa)
+				s.api.logger.Warnw("audit waits for its worker to reconnect", "request", t.ID, "response", t.ResponseID, "worker", t.Owner, "trace_kept", s.traces.has(t.ID), "deadline_daa", t.Draw.DeadlineDaa)
 			}
 			continue
 		}
@@ -670,7 +847,15 @@ func (s *serviceRelay) dispatchLocked() error {
 		if asked && time.Since(last) < openingRetry {
 			continue
 		}
-		if err := cl.Send(gostratum.NewEvent("", "mining.ai_opening", []any{t.ID, t.ResponseID, t.Draw.Seed, t.Draw.AttentionPath, "", ""})); err != nil {
+		params := []any{t.ID, t.ResponseID, t.Draw.Seed, t.Draw.AttentionPath, "", ""}
+		if cl.WorkerName != t.Owner {
+			params = append(params[:5], s.traces.recordURL(cl.WorkerName, t.ID), t.Draw.AcceptedDaa)
+			if s.helpers == nil {
+				s.helpers = make(map[string]bool)
+			}
+			s.helpers[t.ID+"#"+cl.WorkerName] = true
+		}
+		if err := cl.Send(gostratum.NewEvent("", "mining.ai_opening", params)); err != nil {
 			return err
 		}
 		if s.sentAt != nil {
@@ -853,17 +1038,9 @@ func (s *serviceRelay) HandleAnswer(ctx *gostratum.StratumContext, event gostrat
 	if err != nil || !ledger.RequestsChecked {
 		return relayError(ctx, event, 46, "node obligation check unavailable")
 	}
-	var deadline uint64
-	awaited, closed := false, false
-	for _, r := range ledger.AwaitedRequests {
-		if r.RequestHash == t.ID {
-			deadline, awaited = r.WindowEndDaa, true
-		}
-	}
-	for _, h := range ledger.ClosedRequests {
-		closed = closed || h == t.ID
-	}
-	if !requestServable(deadline, awaited, closed, ledger.VirtualDaaScore) {
+	status := newAwaitLedger(ledger)
+	deadline, awaited := status.active[t.ID]
+	if !s.servableLocked(t, status, ledger.VirtualDaaScore) {
 		return relayError(ctx, event, 21, "request is not currently awaited")
 	}
 	if deadline == 0 {
@@ -877,8 +1054,18 @@ func (s *serviceRelay) HandleAnswer(ctx *gostratum.StratumContext, event gostrat
 	if json.Unmarshal(extBytes, &ext) != nil {
 		return relayError(ctx, event, 20, "invalid trace extension")
 	}
-	v, err := s.verifier.call(map[string]any{"op": "answer", "payload": t.Payload, "request": t.ID, "text": p[4], "trace": ext.Trace, "body": ext.Body, "daa": ledger.VirtualDaaScore, "request_daa": t.DAA})
+	sealed := ""
+	if t.Split {
+		if sealed, err = s.sealedPromptLocked(t.ID); err != nil || sealed == "" {
+			return relayError(ctx, event, 46, "sealed prompt unavailable")
+		}
+	}
+	v, err := s.verifier.call(map[string]any{"op": "answer", "payload": t.Payload, "sealed": sealed, "request": t.ID, "text": p[4], "trace": ext.Trace, "body": ext.Body, "daa": ledger.VirtualDaaScore, "request_daa": t.DAA})
 	if err != nil {
+		if !s.verifier.healthy() {
+			// Not the worker's fault: the request is sent again once the verifier is back.
+			delete(s.lastSent, fmt.Sprintf("%s#%d", t.ID, ctx.Id))
+		}
 		return relayError(ctx, event, 20, "answer/trace verification failed")
 	}
 	tx, id, err := serviceTransaction(subnetworkAiResponse, v.Payload)
@@ -912,11 +1099,21 @@ func (s *serviceRelay) HandleOpening(ctx *gostratum.StratumContext, event gostra
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t := s.state.Tasks[get(1)]
-	if t == nil || t.Owner != ctx.WorkerName || get(0) != workerLogin(ctx) || get(2) != t.ResponseID || t.Draw == nil {
+	if t == nil || (t.Owner != ctx.WorkerName && !s.helpers[t.ID+"#"+ctx.WorkerName]) || get(0) != workerLogin(ctx) || get(2) != t.ResponseID || t.Draw == nil {
 		return relayError(ctx, event, 24, "opening does not belong to this worker/response")
 	}
 	if get(5) != "" {
-		s.err = "owning worker could not produce an audit opening"
+		key := openingKey(t.Draw)
+		if s.openingRefused == nil {
+			s.openingRefused = make(map[string]time.Time)
+		}
+		s.openingRefused[key+"#"+ctx.WorkerName] = time.Now()
+		s.warnOnce("refused:"+key+ctx.WorkerName, "worker could not produce an audit opening", "request", t.ID, "worker", ctx.WorkerName, "reason", shortReason(get(5)))
+		if next := s.openingWorkerLocked(t); next != nil && next.WorkerName != ctx.WorkerName {
+			delete(s.lastSent, key)
+		} else if t.Owner == ctx.WorkerName {
+			s.err = "owning worker could not produce an audit opening"
+		}
 		return relayError(ctx, event, 46, "worker audit failure retained")
 	}
 	ledger, err := s.nodeObligationsLocked(nil)
@@ -970,6 +1167,12 @@ func (s *serviceRelay) HandleOpening(ctx *gostratum.StratumContext, event gostra
 		}
 	}
 	return ctx.Reply(gostratum.NewResponse(event, true, nil))
+}
+
+// shortReason bounds a worker's text before it is logged.
+func shortReason(text string) string {
+	r := []rune(strings.ToValidUTF8(text, ""))
+	return fmt.Sprintf("%q", string(r[:min(len(r), 120)]))
 }
 
 func workerLogin(ctx *gostratum.StratumContext) string {

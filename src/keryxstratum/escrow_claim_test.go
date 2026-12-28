@@ -1,9 +1,12 @@
 package keryxstratum
 
 import (
+	"errors"
 	"testing"
 
+	"github.com/keryx-labs/keryx-stratum-bridge/src/keryxrpc"
 	w "github.com/keryx-labs/keryx-stratum-bridge/src/keryxrpc/keryxwire"
+	"go.uber.org/zap"
 )
 
 func escrowTestRelay() *serviceRelay {
@@ -57,5 +60,38 @@ func TestNonCoinbaseTransactionsAreIgnored(t *testing.T) {
 	s.recordEscrowLocked(b)
 	if len(s.state.Escrows) != 0 {
 		t.Fatal("a non-coinbase transaction was tracked as escrow")
+	}
+}
+
+func TestClaimAnswersOnlySettleWhatTheNodeSettled(t *testing.T) {
+	refused := func(reason string) error { return &keryxrpc.RejectedError{Reason: reason} }
+	for _, c := range []struct {
+		name         string
+		resend       bool
+		err          error
+		done, dead   bool
+		stillClaimed bool
+	}{
+		{"node unreachable, first claim", false, errors.New("failed receiving node response"), false, false, false},
+		{"node unreachable, sent claim", true, errors.New("failed receiving node response"), false, false, true},
+		{"mempool full", false, refused("the mempool because it's full"), false, false, false},
+		{"already in the mempool", true, refused("transaction aa is already in the mempool"), false, false, true},
+		{"spent in the mempool", true, refused("output aa already spent by transaction bb in the mempool"), false, false, true},
+		{"accepted", true, refused("transaction aa was already accepted by the consensus"), true, false, true},
+		{"mined earlier", true, refused("transaction aa is an orphan where orphan is disallowed"), true, false, true},
+		{"refused again", true, refused("transaction aa is not standard"), false, false, true},
+		{"unknown output", false, refused("transaction aa is an orphan where orphan is disallowed"), false, true, false},
+	} {
+		s := escrowTestRelay()
+		s.path = t.TempDir() + "/state.json"
+		s.api = &KeryxApi{logger: zap.NewNop().Sugar()}
+		e := &escrowOutput{Txid: "aa", Amount: 100_000_000}
+		if c.resend {
+			e.Claim = "cc"
+		}
+		s.settleClaimLocked([]*escrowOutput{e}, "cc", 1, c.resend, c.err)
+		if e.Done != c.done || (e.Dead != "") != c.dead || (e.Claim != "") != c.stillClaimed {
+			t.Errorf("%s: %+v", c.name, e)
+		}
 	}
 }

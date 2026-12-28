@@ -112,7 +112,7 @@ func (c *clientListener) NewBlockAvailable(kapi *KeryxApi) {
 			gated := !state.capabilitiesReady ||
 				(c.minHoldingSompi > 0 && !state.holdsEnough)
 			state.challengeLock.Unlock()
-			if gated || !c.shareHandler.canMine() {
+			if gated || !c.shareHandler.canMineAny(state.DeclaredModels()) {
 				return
 			}
 			template, err := kapi.GetBlockTemplate(client)

@@ -3,6 +3,7 @@ package keryxstratum
 import (
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -227,6 +228,7 @@ type dashboard struct {
 	sh      *shareHandler
 	service *serviceRelay
 	strikes *strikeMonitor
+	holder  *holderMonitor
 	ring    *logRing
 	start   time.Time
 	synced  func() bool
@@ -361,6 +363,15 @@ func metric(label string, value string, col rgb, width int) []seg {
 	return []seg{{"  " + pad(label, 18), colDim}, {pad(value, max(0, width-20)), col}}
 }
 
+// minDialLogRows is how many log rows the dial leaves when it makes the panes taller.
+const minDialLogRows = 10
+
+// dialFits reports whether panes of `with` rows, instead of `without`, still leave room for the logs.
+func dialFits(height, without, with int) bool {
+	logs := height - 4 - with
+	return logs >= minDialLogRows || (logs >= 4 && with <= without)
+}
+
 func (d *dashboard) draw() {
 	w, h := terminalSize()
 	if w < 60 || h < 16 {
@@ -388,14 +399,14 @@ func (d *dashboard) draw() {
 	if !synced {
 		nodeText, nodeCol = "Not Synced", colWarn
 	}
-	strikeText, strikeCol := "--", colMuted
+	strikeText, strikeCol := "—", colMuted
 	if standing.Available {
-		strikeText, strikeCol = fmt.Sprintf("%d/%d", standing.ConsecutiveMisses, standing.LifetimeStrikes), colOK
-		if standing.ConsecutiveMisses > 0 {
+		strikeText, strikeCol = standing.bar(), colOK
+		switch {
+		case strings.HasPrefix(strikeText, "SUSPENDED"):
+			strikeCol = colErr
+		case standing.ConsecutiveMisses > 0 || standing.PendingBurns > 0:
 			strikeCol = colWarn
-		}
-		if standing.SuspendedUntilDAA > inf.daa {
-			strikeText, strikeCol = "SUSPENDED", colErr
 		}
 	}
 	serviceText, serviceCol := "Ready", colOK
@@ -440,16 +451,21 @@ func (d *dashboard) draw() {
 	lcol = append(lcol, metric("Escrow key", truncateMiddle(standing.EscrowKey, 19), colText, leftW))
 	lcol = append(lcol, []seg{})
 	lcol = append(lcol, header("SERVICE", leftW))
-	burnCol := colText
-	if standing.PendingBurns > 0 {
-		burnCol = colWarn
-	}
 	if standing.Available {
-		lcol = append(lcol, metric("Strikes", fmt.Sprintf("%d consecutive / %d lifetime", standing.ConsecutiveMisses, standing.LifetimeStrikes), strikeCol, leftW))
-		lcol = append(lcol, metric("Pending burns", fmt.Sprintf("%d (%s sompi)", standing.PendingBurns, standing.BurnedSompi), burnCol, leftW))
+		lcol = append(lcol, metric("Strikes", strikeText, strikeCol, leftW))
+		for _, detail := range standing.details() {
+			lcol = append(lcol, []seg{{"    " + detail, strikeCol}})
+		}
 	} else {
 		lcol = append(lcol, metric("Strikes", "unavailable", colWarn, leftW))
 	}
+	reward, holderRow := d.holder.snapshot(), len(lcol)
+	if reward != nil {
+		lcol = append(lcol, metric("Holder reward", reward.short(), colText, leftW))
+	} else {
+		lcol = append(lcol, metric("Holder reward", "—", colMuted, leftW))
+	}
+	holderEnd := len(lcol)
 	lcol = append(lcol, metric("Escrow locked", fmt.Sprintf("%.2f KRX (%d outputs, %d mature)", float64(inf.escrow.lockedSompi)/1e8, inf.escrow.tracked, inf.escrow.mature), colText, leftW))
 	lcol = append(lcol, metric("Escrow claimed", fmt.Sprintf("%.2f KRX (%d in flight)", float64(inf.escrow.claimedSompi)/1e8, inf.escrow.inFlight), colText, leftW))
 	lcol = append(lcol, metric("Requests kept", fmt.Sprint(inf.requests), colText, leftW))
@@ -494,6 +510,25 @@ func (d *dashboard) draw() {
 			{pad(last, 8), lastCol},
 			{formatAge(r.up), colText},
 		})
+	}
+
+	if reward != nil && supportsBraille() && rightW >= dialPaneWidth {
+		if dial := reward.dial(); dial != nil {
+			withDial := append(append(slices.Clone(rcol), []seg{}, header("HOLDER REWARD", rightW)), dial...)
+			without := append(slices.Clone(lcol[:holderRow]), lcol[holderEnd:]...)
+			if dialFits(h, max(len(lcol), len(rcol)), max(len(without), len(withDial))) {
+				lcol, rcol = without, withDial
+			}
+		}
+	}
+
+	if reward != nil && rightW >= dialPaneWidth {
+		if mix := reward.tierMix(); mix != nil {
+			withMix := append(append(slices.Clone(rcol), []seg{}, header(reward.tierMixTitle(), rightW)), mix...)
+			if dialFits(h, max(len(lcol), len(rcol)), max(len(lcol), len(withMix))) {
+				rcol = withMix
+			}
+		}
 	}
 
 	body := max(len(lcol), len(rcol))
