@@ -204,8 +204,10 @@ func TestAnotherWorkerOpensAnAuditFromTheKeptRecord(t *testing.T) {
 	if got := post(store.uploadURL("rig01", id)+"/"+id, record); got != http.StatusCreated || !store.has(id) {
 		t.Fatalf("record not kept: HTTP %d", got)
 	}
-	if info, _ := os.Stat(store.path(id)); info.Mode().Perm()&0077 != 0 {
-		t.Fatalf("record is readable by others: %v", info.Mode())
+	if runtime.GOOS != "windows" { // no Unix permission bits there
+		if info, err := os.Stat(store.path(id)); err != nil || info.Mode().Perm()&0077 != 0 {
+			t.Fatalf("record is readable by others: %v, %v", info, err)
+		}
 	}
 	if resp, _ := http.Get(store.recordURL("rig02", id)); resp.StatusCode != http.StatusForbidden {
 		t.Fatal("a worker read a record it was not asked to open")
