@@ -9,29 +9,31 @@ Connects your Keryx rigs to your own node over Stratum. The bridge mines to one 
 - Escrow: the escrow outputs of the bridge's blocks are tracked and claimed to the payout address once their lock expires (batches of up to 87 outputs, network fee of 0.003 to 0.1 KRX per batch).
 - Terminal dashboard with hashrate, network hashrate, workers, strikes, holder reward, escrow and request timing.
 
-Supports First Contact (nine tiers, strikes per tier, prompts sent in parts), active on mainnet since DAA 189,350,000. Needs a node v1.7.0 or later and the official miner v0.6.5 or later. Update the bridge and its verifier together.
+Supports First Contact (nine tiers, strikes per tier, prompts sent in parts), active on mainnet since DAA 189,350,000. Supports Ignition (requests naming their miners, keys released after a draw, models and rewards published on chain), active on mainnet from DAA 201,450,000. Needs a node v1.7.2 or later and the official miner v0.6.7 or later. Update the bridge and its verifier together.
 
-## Build
+## Download
 
-Requirements: Go 1.26.11+, a C compiler, Rust 1.96.1+. On Windows, MinGW GCC on `PATH`.
+Get the latest package from the [Releases page](https://github.com/Keryx-Labs/keryx-stratum-bridge/releases):
 
-```sh
-./make_release.sh        # Linux
-./build.ps1              # Windows
-```
+| Package | For |
+|---|---|
+| `keryx-stratum-bridge-<version>-linux-amd64.tar.gz` | Linux x86_64 (glibc 2.35+) |
+| `keryx-stratum-bridge-<version>-win64-amd64.zip` | Windows 10/11 x86_64 |
 
-This writes `bin/keryxbridge`, `bin/keryx-bridge-verifier` and `bin/SHA256SUMS`.
+Each package holds `keryxbridge`, `keryx-bridge-verifier`, a sample `config.yaml`, this README, the licenses and `SHA256SUMS`.
+
+To update, stop the bridge, replace **both** programs, keep your own `config.yaml`, `secrets/` and `state/`, and start it again.
 
 ## Set up
 
-Everything below happens in `cmd/keryxbridge/`. Paths in `config.yaml` are relative to that file.
+Everything below happens in the folder of the package. Paths in `config.yaml` are relative to that file.
 
 **1. Escrow key and delegation.** The bridge signs with an escrow key delegated by your payout address. Use the escrow key and certificate your miner already uses for that address, or create a dedicated one:
 
 ```sh
 mkdir -p secrets state && chmod 700 secrets
 openssl rand -hex 32 > secrets/escrow.key && chmod 600 secrets/escrow.key
-(cd ../../verifier && cargo run --release --example escrow_pubkey -- ../cmd/keryxbridge/secrets/escrow.key)
+./keryx-bridge-verifier escrow-pubkey secrets/escrow.key
 ```
 
 Then sign the delegation in `keryx-cli`, with the wallet that holds the payout address:
@@ -70,7 +72,7 @@ The bridge checks the address, the key and the certificate at startup and refuse
 ## Run
 
 ```sh
-../../bin/keryxbridge -config config.yaml
+./keryxbridge -config config.yaml
 ```
 
 On each rig:
@@ -109,6 +111,14 @@ trace_url: https://bridge.example.net:5556
   - `GET /bridge/pubkey`: escrow public key and service identity
 - **Prometheus** on `prom_port`.
 
+## Source code
+
+This repository distributes the precompiled releases. The source of the versions up to v1.1.0 stays available in its history and under the matching tags; later versions are published as binaries only.
+
+Questions and suggestions are welcome on [Discord](https://discord.gg/U9eDmBUKTF). For a vulnerability, follow [SECURITY.md](SECURITY.md).
+
 ## License
 
-See [LICENSE](LICENSE).
+From v1.2.0, the packages are free to use for mining, under the [Keryx Stratum Bridge Binary License](LICENSE): no redistribution, modification or reverse engineering. The source already published here keeps its MIT license.
+
+Keryx Stratum Bridge is derived from [kaspa-stratum-bridge](https://github.com/onemorebsmith/kaspa-stratum-bridge); the original license is in [LICENSE-MIT](LICENSE-MIT), credits and third-party licenses are in [NOTICE](NOTICE) and [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).

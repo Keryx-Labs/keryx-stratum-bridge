@@ -18,18 +18,13 @@ escrow_key_file: secrets/escrow.key
 escrow_cert: ""
 worker_auth_file: secrets/worker-tokens.json
 service_state_file: state/service-state.json
-verifier_binary: ../../bin/keryx-bridge-verifier
+verifier_binary: keryx-bridge-verifier
 # Optional local integrity pin. A hash is not remote software attestation.
 verifier_sha256: ""
 
 # Required together when stratum_port listens outside loopback.
-# Direct stratum+ssl:// / stratum+tls:// needs official miner dfca69de or later.
-# Use a certificate covering the miner's server hostname; see docs/stratum-tls.md.
+# Use a certificate covering the hostname your rigs connect to; see docs/stratum-tls.md.
 tls_cert_file: ""
 tls_key_file: ""
 
-# Block-task work is unscheduled on the pinned H15/H16 networks.
-# H15 PoM v5 and H16 pad parameters are selected by the official verifier.
-block_task_activation_daa: 0
-min_holding_krx: 0
 mine_when_not_synced: false

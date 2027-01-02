@@ -1,0 +1,13 @@
+Keryx Stratum Bridge
+Copyright 2026-2027 Keryx Labs and contributors
+
+Keryx Stratum Bridge is a modified version of kaspa-stratum-bridge
+(https://github.com/onemorebsmith/kaspa-stratum-bridge), by Brandon Smith and
+contributors, licensed under MIT (see LICENSE-MIT). The history of the public
+repository lists every contributor up to v1.1.0.
+
+From v1.2.0 onwards, the packages are distributed under the Keryx Stratum Bridge
+Binary License (see LICENSE).
+
+The packages also contain Go modules, Rust crates and code from the Keryx node,
+under their own licenses, listed in THIRD-PARTY-LICENSES.txt.

@@ -1,21 +1,53 @@
-MIT License
+KERYX STRATUM BRIDGE BINARY LICENSE
+Version 1.0, January 2027
 
-Copyright (c) 2022 Brandon Smith
+Copyright 2027 Keryx Labs. All rights reserved.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+This license covers the Keryx Stratum Bridge packages published by Keryx Labs
+from version 1.2.0 onwards (the "Software"). By using the Software you accept it.
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. What you may do
+   You may, free of charge, download the Software and run it on any machine you
+   own, rent or manage, for personal or commercial mining on the Keryx network
+   and its test networks. You may make the copies this requires, backups
+   included.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+2. What you may not do
+   Without prior written permission from Keryx Labs, you may not:
+   a) publish, mirror, sell, rent or sublicense the Software, or include it in
+      another product or package. Linking to the official release page or its
+      files is allowed;
+   b) modify the Software, or distribute a modified version of it;
+   c) decompile, disassemble or otherwise reverse engineer the Software, or
+      extract its components to use them elsewhere;
+   d) remove or change its notices, or present it as your own work;
+   e) use the name Keryx or its logos in a way that suggests a version or a
+      product is official when it is not.
+
+3. Exceptions
+   Section 2 does not apply where the law grants you a right that a license
+   cannot take away. Good-faith security research is allowed, provided the
+   findings are reported privately through
+   https://github.com/Keryx-Labs/keryx-stratum-bridge/security/advisories and are not used
+   against the network or its users.
+
+4. Third-party components
+   The Software contains components under their own licenses, listed in NOTICE
+   and THIRD-PARTY-LICENSES.txt. Those licenses govern these components, and
+   nothing here restricts the rights they give you. Source code previously
+   published by Keryx Labs keeps the license it was published under.
+
+5. Termination
+   This license ends automatically if you break it. You must then stop using the
+   Software and delete your copies.
+
+6. No warranty
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+   NON-INFRINGEMENT.
+
+7. Limitation of liability
+   TO THE EXTENT PERMITTED BY LAW, KERYX LABS AND ITS CONTRIBUTORS ARE NOT LIABLE
+   FOR ANY DAMAGE ARISING FROM THE SOFTWARE OR ITS USE, INCLUDING LOST REWARDS,
+   LOST FUNDS OR KEYS, SERVICE STRIKES, DOWNTIME AND HARDWARE DAMAGE. SUPPLIERS OF
+   THE THIRD-PARTY COMPONENTS ARE NOT LIABLE EITHER.
